@@ -24,7 +24,7 @@ p4_metrics <- function(y, p, thr) {
 
 p4_youden <- function(y, p) {
   r <- roc(y, p, quiet = TRUE, direction = "<", levels = 0:1)
-  as.numeric(coords(r, "best", best.method = "youden", ret = "threshold", transpose = TRUE)[1])
+  as.numeric(coords(r, "best", best.method = "youden", ret = "threshold", transpose = FALSE)[1, 1])
 }
 
 # Plis stratifiés : même proportion de pneumonies dans chaque pli.
