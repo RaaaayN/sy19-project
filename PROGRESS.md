@@ -1,7 +1,7 @@
 # PROGRESS : projet 4, détection de pneumonie (PneumoniaMNIST)
 
-- [ ] 1. Données : lecture des `.npz` en R pur, trois résolutions, découpage officiel, test
-- [ ] 2. Exploration : classes par split, images types, image moyenne par classe, ACP
+- [x] 1. Données : lecture des `.npz` en R pur, trois résolutions, découpage officiel, test
+- [x] 2. Exploration : classes par split, images types, image moyenne par classe, ACP
 - [ ] 3. Protocole commun : CV stratifiée 5 plis sur le train, seuil choisi sur la validation, test touché une fois ; AUC (IC DeLong), sensibilité, spécificité, exactitude équilibrée
 - [ ] 4. Baselines : classe majoritaire, intensité moyenne de l'image
 - [ ] 5. Logistique pénalisée (ridge, lasso) sur les pixels, carte des coefficients
