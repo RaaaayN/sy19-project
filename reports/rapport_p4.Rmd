@@ -1,0 +1,151 @@
+---
+title: "Ce que voit un classifieur de pneumonie"
+subtitle: "Radiographies thoraciques pédiatriques (PneumoniaMNIST) : comparaison de méthodes, résolution, et apprentissage par raccourci — SY19, A26"
+date: "Décembre 2026"
+lang: fr
+output:
+  pdf_document:
+    latex_engine: xelatex
+    number_sections: true
+    fig_caption: true
+geometry: "left=1.8cm,right=1.8cm,top=1.6cm,bottom=1.8cm"
+fontsize: 10pt
+mainfont: "Helvetica Neue"
+colorlinks: true
+linkcolor: "black"
+urlcolor: "blue"
+header-includes:
+  - \usepackage{booktabs}
+  - \usepackage{float}
+  - \floatplacement{figure}{htbp}
+  - \setlength{\parskip}{3pt}
+  - \usepackage{titlesec}
+  - \titlespacing*{\section}{0pt}{8pt}{3pt}
+  - \titlespacing*{\subsection}{0pt}{6pt}{2pt}
+  - \usepackage{caption}
+  - \captionsetup{font=small,labelfont=bf,skip=2pt}
+  - \usepackage[most]{tcolorbox}
+  - \newtcolorbox{cle}{colback=gray!7,colframe=gray!40,boxrule=0.4pt,arc=1mm,left=4pt,right=4pt,top=2pt,bottom=2pt}
+---
+
+```{r setup, include = FALSE}
+# Rendu : Rscript -e 'rmarkdown::render("reports/rapport_p4.Rmd")' depuis la racine du worktree.
+# Figures : src/p4_figures_rapport.R ; tous les chiffres sont lus dans reports/metrics/.
+knitr::opts_knit$set(root.dir = normalizePath(".."))
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE, fig.align = "center")
+```
+
+```{r donnees}
+m   <- function(f) read.csv(file.path("reports/metrics", f))
+fig <- function(f) knitr::include_graphics(normalizePath(file.path("reports/figures/rapport", f)))
+nb  <- function(x, d = 3) formatC(x, format = "f", digits = d, decimal.mark = ",")
+pc  <- function(x, d = 1) formatC(100 * x, format = "f", digits = d, decimal.mark = ",")
+ent <- function(x) formatC(x, format = "d", big.mark = " ")
+cmp <- m("p4_comparaison.csv"); cl <- m("p4_classes.csv"); acp <- m("p4_acp_variance.csv")
+r <- function(k) cmp[cmp$modele == k, ]
+hp <- function(k) read.csv(sprintf("reports/metrics/p4_models/%s.csv", k))[1, ]
+dec <- m("p4_decalage_scores.csv")
+res <- m("p4_invest_resolution.csv")
+ar <- aggregate(cbind(auc_val, auc_test) ~ modele + res + frac, res, mean)
+a <- function(mo, rs, fr, j = "auc_test") ar[ar$modele == mo & ar$res == rs & ar$frac == fr, j]
+mq <- m("p4_invest_masque_reapprentissage.csv")
+amq <- aggregate(cbind(auc_val, auc_test) ~ variante + modele, mq, mean)
+q <- function(v, mo, j = "auc_test") amq[amq$variante == v & amq$modele == mo, j]
+mt <- m("p4_invest_masque_test.csv"); sal <- m("p4_invest_saillance.csv")
+```
+
+\vspace{-6pt}
+
+\begin{cle}
+\textbf{En bref.} Sur `r ent(sum(cl$n))` radiographies thoraciques d'enfants (PneumoniaMNIST), nous comparons neuf classifieurs du cours, de la logistique pénalisée au réseau convolutif. En validation, tous dépassent 0,98 d'AUC ; sur l'échantillon de test officiel, issu d'une autre extraction, ils perdent jusqu'à 0,10 d'AUC et un tiers de leur spécificité. Les trois meilleurs (ACP + SVM, forêt aléatoire, CNN : AUC test `r nb(r("cnn")$auc_test, 2)` à `r nb(r("svm_rbf")$auc_test, 2)`) sont statistiquement indiscernables. Deux investigations expliquent pourquoi : (1) 28 pixels et quelques centaines d'images suffisent presque ; (2) un CNN qui ne voit \emph{que les quatre coins de l'image}, hors du thorax, atteint encore `r nb(q("coins_seuls", "cnn", "auc_val"), 2)` d'AUC en validation. La base contient un signal non pulmonaire que tous les modèles exploitent.
+\end{cle}
+
+# Problème et données
+
+**Pourquoi c'est utile.** La pneumonie est la première cause infectieuse de décès de l'enfant de moins de 5 ans. Son diagnostic repose sur la radiographie thoracique, lue par un radiologue, rare là où la maladie est fréquente. Un classifieur fiable servirait au tri. **Question : peut-on distinguer une radiographie normale d'une pneumonie avec les méthodes du cours, de quoi la performance dépend-elle, et sur quoi les modèles s'appuient-ils ?**
+
+**Données.** PneumoniaMNIST (MedMNIST v3, Yang et al., 2023, licence CC BY 4.0) reprend les radiographies de face de Kermany et al. (2018), prises chez des enfants de 1 à 5 ans à Guangzhou, recadrées au carré et réduites en 28, 64 ou 128 pixels de niveaux de gris. Nous lisons les fichiers `.npz` de Zenodo directement en R. Le découpage est imposé : train `r ent(cl$n[cl$split=="train"])`, validation `r ent(cl$n[cl$split=="val"])`, test `r ent(cl$n[cl$split=="test"])` images. Le train et la validation sont tirés du même ensemble ; le **test est l'échantillon de test original** de Kermany et al., moins déséquilibré (`r pc(cl$taux_pneumonie[cl$split=="test"])` % de pneumonies contre `r pc(cl$taux_pneumonie[cl$split=="train"])` %). Les variables sont les pixels : 4 096 à la résolution principale de 64 px, très redondants (10 composantes principales portent `r pc(acp$variance_cumulee[10], 0)` % de la variance).
+
+```{r fig1, fig.cap = "Exemples (128 px), image moyenne des pneumonies et différence des moyennes pneumonie − normal (64 px). Les champs pulmonaires sont plus clairs chez les malades (opacités, en rouge), mais le cadrage diffère aussi : le cou et les épaules (bleu, en haut) sont moins visibles.", out.width = "100%"}
+fig("fig1_donnees.png")
+```
+
+# Protocole expérimental
+
+- **Sélection sur le train seulement.** Validation croisée stratifiée à 5 plis pour glmnet, LDA, QDA et le SVM, avec l'ACP et la standardisation **réajustées dans chaque pli** pour éviter toute fuite ; erreur out-of-bag pour la forêt ; hold-out stratifié de 20 % du train pour les réseaux de neurones (hyperparamètres et nombre d'époques).
+- **Seuil de décision.** Il maximise l'indice de Youden (sensibilité + spécificité − 1) sur la validation officielle. L'accuracy serait trompeuse : tout classer « pneumonie » donne `r pc(cl$taux_pneumonie[cl$split=="train"], 0)` %.
+- **Test.** Il est évalué une seule fois, jamais utilisé pour choisir. Nous rapportons l'AUC avec son intervalle de confiance à 95 % de DeLong, la sensibilité, la spécificité et l'exactitude équilibrée. Les AUC sont comparées par le test de DeLong apparié.
+
+# Méthodes comparées et résultats
+
+Neuf modèles en quatre familles, plus la classe majoritaire :
+
+- **référence sans forme :** logistique sur deux statistiques globales, l'intensité moyenne et le contraste de l'image ;
+- **linéaires sur les pixels :** logistique ridge et lasso (glmnet, $\lambda$ par la règle 1-SE), ACP + LDA (`r hp("lda")$k` composantes) ;
+- **non linéaires :** ACP + QDA, ACP + SVM à noyau RBF (`r hp("svm_rbf")$k` composantes, $C$ = `r hp("svm_rbf")$C`, $\gamma$ = `r hp("svm_rbf")$gamma_relatif`/k, grille de 27 combinaisons), forêt aléatoire sur les pixels (`ranger`, mtry = `r hp("random_forest")$mtry`) ;
+- **réseaux de neurones** (paquet R `torch`, GPU) : MLP à deux couches cachées de `r hp("mlp")$h` neurones ; CNN à trois blocs convolution-normalisation-ReLU-max pooling, moyenne globale et sortie logistique (environ 23 600 paramètres). Pour le CNN, la grille croise dropout, weight decay et augmentation par translation, comme au cours 13 ; le hold-out retient weight decay `r hp("cnn")$wd` sans dropout ni augmentation.
+
+```{r tab1}
+k <- c("intensite_contraste", "ridge", "lasso", "lda", "qda", "svm_rbf", "random_forest", "mlp", "cnn")
+lab <- c("Intensité + contraste", "Logistique ridge", "Logistique lasso", "ACP + LDA", "ACP + QDA", "ACP + SVM RBF", "Forêt aléatoire", "MLP", "CNN")
+x <- cmp[match(k, cmp$modele), ]
+t1 <- data.frame(Modèle = lab, `AUC val.` = nb(x$auc_val),
+                 `AUC test [IC 95 %]` = sprintf("%s [%s ; %s]", nb(x$auc_test), nb(x$auc_bas), nb(x$auc_haut)),
+                 Sensib. = nb(x$sensibilite, 2), Spécif. = nb(x$specificite, 2), `Exact. équil.` = nb(x$exactitude_equilibree_test, 2),
+                 `Exact. équil. oracle` = nb(x$exactitude_equilibree_oracle, 2),
+                 `p DeLong` = ifelse(is.na(x$p_delong_vs_meilleur), "—", ifelse(x$p_delong_vs_meilleur < 0.001, "< 0,001", nb(x$p_delong_vs_meilleur, 2))),
+                 check.names = FALSE)
+knitr::kable(t1, format = "latex", booktabs = TRUE, align = "lccccccc",
+             caption = "Résultats sur le test officiel (624 images). Seuil choisi en validation ; « oracle » : seuil de Youden choisi sur le test lui-même, inaccessible en pratique ; p : DeLong apparié contre le SVM, meilleur en validation.") |>
+  gsub(pattern = "\\\\begin\\{table\\}", replacement = "\\\\begin{table}[H]\\\\small")
+```
+
+```{r fig2, fig.cap = "(a) AUC en validation (gris) et sur le test (noir, IC 95 \\% de DeLong) : tous les modèles chutent. (b) Scores du CNN : sur le test, beaucoup de radios normales (bleu) passent au-dessus du seuil choisi en validation (tirets).", out.width = "100%"}
+fig("fig2_comparaison.png")
+```
+
+**Lecture.**
+
+- **Le classement.** L'ACP + SVM, la forêt et le CNN forment le groupe de tête, sans différence significative ($p$ = `r nb(r("random_forest")$p_delong_vs_meilleur, 2)` et `r nb(r("cnn")$p_delong_vs_meilleur, 2)`). Les modèles linéaires (ridge, lasso, LDA) sont un cran en dessous, à `r nb(r("lda")$auc_test, 2)`. La QDA, qui estime une covariance par classe en `r hp("qda")$k` dimensions, généralise le moins bien. Le CNN n'apporte rien de mesurable par rapport à un SVM sur 50 composantes principales.
+- **Ce que regardent les modèles linéaires.** La carte des coefficients du ridge (figure 4a) est lisible : les champs pulmonaires poussent vers « pneumonie », le cou, les épaules, le médiastin et le bas de l'image vers « normal ». Le lasso garde `r m("p4_logit_selection.csv")$non_nuls[2]` pixels dispersés pour la même AUC : avec des variables aussi corrélées, il en choisit une par groupe, ce qui rend sa carte inexploitable.
+- **Le décalage validation → test.** Toutes les AUC baissent de 0,04 à 0,10 sur le test, et la spécificité tombe autour de 0,70. Pour le CNN, `r pc(dec$p.part_sup_seuil[dec$jeu=="test" & dec$classe=="normal"], 0)` % des radios normales du test dépassent le seuil, contre `r pc(dec$p.part_sup_seuil[dec$jeu=="val" & dec$classe=="normal"], 0)` % en validation (figure 2b). Le seuil n'explique pas tout : même au seuil oracle, l'exactitude équilibrée reste inférieure de 0,07 à 0,11 à celle de la validation. **Les radios normales du test sont différentes de celles du train**, ce qui fait douter de ce que les modèles ont appris. Les deux investigations testent cette hypothèse.
+
+# Investigation 1 : de quelle résolution et de combien d'images a-t-on besoin ?
+
+**Question.** Le CNN tire-t-il parti d'une meilleure résolution et de plus d'images, là où le SVM et la forêt plafonneraient ? **Protocole.** Plan factoriel : résolution {28, 64, 128 px} × fraction du train {10, 25, 50, 100 %} × 3 sous-échantillons stratifiés, avec les hyperparamètres retenus à 64 px pour isoler l'effet des données (le `mtry` et la translation sont mis à l'échelle de la résolution). 108 apprentissages au total.
+
+```{r fig3, fig.cap = "AUC sur le test selon le nombre d'images d'apprentissage, pour chaque résolution (moyenne et étendue sur trois sous-échantillons).", out.width = "100%"}
+fig("fig3_resolution.png")
+```
+
+**Résultats.** INVEST1_RESULTATS
+
+# Investigation 2 : les modèles regardent-ils les poumons ?
+
+**Question.** La différence des images moyennes (figure 1) et le décalage du test suggèrent un *apprentissage par raccourci* : le modèle s'appuierait sur des indices non pathologiques corrélés à l'étiquette (cadrage, morphologie, conditions d'acquisition). **Protocole.** Nous remplaçons une zone de l'image par l'image moyenne du train, **à l'apprentissage comme au test**, et réapprenons le SVM et le CNN (trois initialisations). Cinq variantes : image complète ; centre seul (carré central de 60 % du côté) ; périphérie seule ; **quatre coins seuls** (carrés de 15 % du côté, 9 % des pixels, hors du thorax) ; **bande du haut seule** (12 % : cou et épaules). Nous calculons aussi la saillance du CNN principal, $|\partial\,\text{logit} / \partial\,\text{pixel}|$ moyenne sur le test.
+
+```{r fig4, fig.cap = "(a) Zones masquées (jaune : centre ; cyan : coins ; magenta : bande du haut), coefficients de la logistique ridge, importance des pixels dans la forêt, saillance moyenne du CNN sur le test. (b) AUC après réapprentissage sur la seule zone visible (CNN : moyenne de trois initialisations).", out.width = "100%", fig.show = "hold"}
+fig("fig4a_cartes.png"); fig("fig4b_masque.png")
+```
+
+**Résultats.**
+
+1. **Le centre n'est pas nécessaire.** Avec le centre masqué, le CNN garde `r nb(q("peripherie_seule", "cnn", "auc_val"))` d'AUC en validation et `r nb(q("peripherie_seule", "cnn"))` sur le test, autant qu'avec le centre seul (`r nb(q("centre_seul", "cnn"))`). La périphérie contient toutefois encore le bord externe des poumons.
+2. **Hors du thorax, le signal reste fort.** Avec seulement les quatre coins, qui ne montrent que les épaules, le fond et le haut de l'abdomen, le CNN atteint `r nb(q("coins_seuls", "cnn", "auc_val"))` d'AUC en validation et `r nb(q("coins_seuls", "cnn"))` sur le test ; avec la seule bande du cou et des épaules, `r nb(q("haut_seul", "cnn", "auc_val"))` et `r nb(q("haut_seul", "cnn"))`. Le SVM suit la même tendance, un peu plus bas (`r nb(q("coins_seuls", "svm_rbf"))` et `r nb(q("haut_seul", "svm_rbf"))` sur le test). Une part importante de la performance ne vient donc pas des poumons.
+3. **La saillance le confirme.** La zone centrale couvre `r pc(sal$part_surface_centre[1], 0)` % de l'image et ne reçoit que `r pc(sal$part_saillance_centre[sal$classe=="pneumonie"], 0)` à `r pc(sal$part_saillance_centre[sal$classe=="normal"], 0)` % de la saillance du CNN, concentrée sur les bords latéraux et le haut de l'image. La forêt place aussi ses pixels les plus importants sur les contours (figure 4a).
+4. **Le raccourci se dégrade sur le test.** Les modèles « coins seuls » perdent `r nb(q("coins_seuls", "cnn", "auc_val") - q("coins_seuls", "cnn"), 2)` d'AUC entre validation et test, contre `r nb(q("complete", "cnn", "auc_val") - q("complete", "cnn"), 2)` pour l'image complète. Le signal non pulmonaire transfère moins bien d'une extraction à l'autre, ce qui explique en partie la chute de la section 3.
+
+**Interprétation.** Le signal hors poumons n'est pas forcément un artefact. Il peut refléter l'âge et la corpulence de l'enfant (taille relative du cou et des épaules), sa position, ou les conditions de prise de vue (enfant malade, alité). Ces variables sont corrélées à la maladie dans cette base, mais rien ne garantit qu'elles le soient ailleurs. Une AUC de 0,99 en validation ne prouve donc pas que le modèle a appris à reconnaître une pneumonie.
+
+# Discussion, limites et perspectives
+
+- **Validation et test.** Une validation tirée du même ensemble que le train surestime nettement la performance. Le test officiel, issu d'une autre extraction, est le seul juge crédible, et il reste interne à un seul hôpital.
+- **Le raccourci.** Il est mesuré mais pas identifié : MedMNIST ne fournit ni l'âge, ni le matériel, ni les métadonnées d'acquisition. Pour le contrer, il faudrait recadrer les images sur les poumons (segmentation), pénaliser la saillance hors des poumons, ou surtout valider sur une base externe (ChestX-ray14, autre hôpital).
+- **Choix méthodologiques.** Les hyperparamètres de l'investigation 1 sont fixés à 64 px : un réglage propre à chaque condition avantagerait peut-être le CNN en 128 px. Le CNN est petit (3 blocs) ; un réseau préentraîné (transfert) pourrait mieux exploiter la résolution, mais n'échapperait pas au raccourci. Le seuil de Youden traite faux positifs et faux négatifs à égalité ; en dépistage, on préférerait fixer une sensibilité cible.
+- **Données réduites.** MedMNIST recadre et réduit les images d'origine, au détriment de détails fins (bronchogramme aérique) qu'un radiologue utilise.
+
+**Conclusion.** Sur PneumoniaMNIST, un SVM sur 50 composantes principales fait aussi bien qu'un CNN, et 28 pixels suffisent presque. Ce n'est pas parce que le problème médical est facile : nos expériences de masquage montrent qu'une grande partie du signal vient de l'extérieur du thorax. Comparer des méthodes ne suffit donc pas à valider un classifieur médical : il faut aussi vérifier sur quoi il s'appuie.
+
+\vspace{4pt}
+\footnotesize
+**Références.** J. Yang et al., « MedMNIST v2: A large-scale lightweight benchmark for 2D and 3D biomedical image classification », *Scientific Data* 10:41, 2023 (données : <https://zenodo.org/records/10519652>). D. S. Kermany et al., « Identifying medical diagnoses and treatable diseases by image-based deep learning », *Cell* 172(5), 2018. R. Geirhos et al., « Shortcut learning in deep neural networks », *Nature Machine Intelligence* 2, 2020. J. R. Zech et al., « Variable generalization performance of a deep learning model to detect pneumonia in chest radiographs », *PLoS Medicine* 15(11), 2018. Code : branche `projet-4-pneumonie-radios` ; notebook reproductible `reports/projet.Rmd`.
