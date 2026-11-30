@@ -15,14 +15,14 @@ p4_mlp <- function(p, h, dropout) nn_sequential(
 # CNN : 3 blocs conv 3x3 -> batch norm -> ReLU -> max pooling, puis moyenne globale, dropout, sortie logit.
 # La moyenne globale rend le réseau indépendant de la résolution (28, 64 ou 128 px) avec les mêmes poids.
 p4_cnn <- nn_module(
-  initialize = function(dropout = 0.3, c = c(16, 32, 64)) {
+  initialize = function(dropout = 0.3, ch = c(16, 32, 64)) {
     blk <- function(i, o) nn_sequential(nn_conv2d(i, o, 3, padding = 1), nn_batch_norm2d(o), nn_relu(), nn_max_pool2d(2))
-    self$f <- nn_sequential(blk(1, c[1]), blk(c[1], c[2]), blk(c[2], c[3]))
-    self$drop <- nn_dropout(dropout); self$out <- nn_linear(c[3], 1)
+    self$f <- nn_sequential(blk(1, ch[1]), blk(ch[1], ch[2]), blk(ch[2], ch[3]))
+    self$drop <- nn_dropout(dropout); self$out <- nn_linear(ch[3], 1)
   },
   forward = function(x) {
     z <- self$f(x)
-    self$out(self$drop(torch_flatten(nnf_adaptive_avg_pool2d(z, 1), start_dim = 2)))
+    self$out(self$drop(torch_flatten(nnf_adaptive_avg_pool2d(z, c(1, 1)), start_dim = 2)))
   })
 
 # X : matrice n x p (pixels 0-1). Pour le CNN, remise en tenseur n x 1 x res x res (ordre ligne par ligne).
