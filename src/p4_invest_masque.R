@@ -2,6 +2,8 @@
 # (A) Réapprentissage sur images masquées : on remplace soit la périphérie (bande de 20 % du côté), soit le
 #     centre (carré central de 60 %), par l'image moyenne du train. Si un modèle qui ne voit QUE la périphérie
 #     reste bon, la base contient un signal hors poumons (cadrage, collimation, marqueurs, morphologie).
+#     La périphérie contient encore le bord externe des poumons : deux variantes plus strictes ne gardent que
+#     les quatre coins (carrés de 15 % du côté) ou la bande du haut (12 % : cou, épaules), sans tissu pulmonaire.
 # (B) Masquage au moment du test seulement, sur le CNN principal (sensibilité à chaque zone).
 # (C) Carte de saillance du CNN principal : |d logit / d pixel| moyen sur le test, part dans le centre.
 # Rscript src/p4_invest_masque.R
@@ -14,11 +16,14 @@ svm_hp <- hp("svm_rbf.csv"); cnn_hp <- hp("cnn.csv")
 # Masques (vecteurs logiques sur les pixels, ordre ligne par ligne)
 b <- round(0.2 * r); ij <- expand.grid(col = 1:r, row = 1:r)          # col varie le plus vite = ordre C
 centre <- ij$row > b & ij$row <= r - b & ij$col > b & ij$col <= r - b
+cc <- round(0.15 * r); coins <- (ij$row <= cc | ij$row > r - cc) & (ij$col <= cc | ij$col > r - cc)
+haut <- ij$row <= round(0.12 * r)
 mu <- colMeans(d$X[tr, ])
 masque <- function(X, zone) { X[, zone] <- rep(mu[zone], each = nrow(X)); X }
 variantes <- list(complete = function(X) X, centre_seul = function(X) masque(X, !centre),
-                  peripherie_seule = function(X) masque(X, centre))
-saveRDS(centre, "reports/preds/p4_masque_centre.rds")
+                  peripherie_seule = function(X) masque(X, centre), coins_seuls = function(X) masque(X, !coins),
+                  haut_seul = function(X) masque(X, !haut))
+saveRDS(list(centre = centre, coins = coins, haut = haut), "reports/preds/p4_masques.rds")
 
 fit_svm <- function(Xa, ya, Xb) {
   k <- svm_hp$k; pc <- p4_pca(Xa, k); s <- apply(pc$train, 2, sd)
@@ -33,17 +38,19 @@ fit_cnn <- function(Xa, ya, Xb, seed) {
   lapply(Xb, function(X) p4_nn_predict(m$net, X, TRUE))
 }
 
-# (A)
+# (A) résultats ajoutés variante par variante (reprise possible)
 yv <- d$y[d$split == "val"]; yt <- d$y[d$split == "test"]
-resA <- do.call(rbind, lapply(names(variantes), function(v) {
+OUT_A <- "reports/metrics/p4_invest_masque_reapprentissage.csv"
+deja <- if (file.exists(OUT_A)) unique(read.csv(OUT_A)$variante) else character(0)
+for (v in setdiff(names(variantes), deja)) {
   X <- variantes[[v]](d$X); Xa <- X[tr, ]; ya <- d$y[tr]; Xb <- list(X[d$split == "val", ], X[d$split == "test", ])
   runs <- c(list(list(modele = "svm_rbf", tirage = 1, p = fit_svm(Xa, ya, Xb))),
             lapply(1:3, function(s) list(modele = "cnn", tirage = s, p = fit_cnn(Xa, ya, Xb, seed = 18 + s))))
   out <- do.call(rbind, lapply(runs, function(u) data.frame(variante = v, modele = u$modele, tirage = u$tirage,
                                                             auc_val = p4_auc(yv, u$p[[1]]), auc_test = p4_auc(yt, u$p[[2]]))))
-  print(out, digits = 4); out
-}))
-write.csv(resA, "reports/metrics/p4_invest_masque_reapprentissage.csv", row.names = FALSE)
+  print(out, digits = 4)
+  write.table(out, OUT_A, sep = ",", append = file.exists(OUT_A), col.names = !file.exists(OUT_A), row.names = FALSE)
+}
 
 # (B) CNN principal, masquage au test seulement
 net <- torch_load("reports/preds/p4_cnn.pt")$to(device = P4_DEVICE)

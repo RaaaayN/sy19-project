@@ -24,11 +24,14 @@ fit_svm <- function(Xa, ya, Xb) {
 fit_rf <- function(Xa, ya, Xb) {
   # mtry retenu à 64 px exprimé en fraction de sqrt(p), pour rester comparable quand p change
   mt <- max(1, round(rf_hp$mtry / 64 * sqrt(ncol(Xa))))
+  nm <- function(X) { colnames(X) <- paste0("px", seq_len(ncol(X))); X }
+  Xa <- nm(Xa); Xb <- lapply(Xb, nm)
   m <- ranger(x = Xa, y = factor(ya, 0:1), num.trees = 300, mtry = mt, min.node.size = rf_hp$min_node,
               probability = TRUE, seed = P4_SEED, num.threads = 8)
   lapply(Xb, function(X) predict(m, X)$predictions[, "1"])
 }
-fit_cnn <- function(Xa, ya, Xb) {                   # early stopping sur 20 % du sous-échantillon, meilleurs poids
+# CNN : early stopping sur 20 % du sous-échantillon (meilleurs poids) ; translation proportionnelle à la résolution
+fit_cnn <- function(Xa, ya, Xb) {
   ho <- p4_holdout(ya); fi <- setdiff(seq_along(ya), ho)
   r <- p4_nn_train(Xa[fi, ], ya[fi], cnn = TRUE, epochs = 30, dropout = cnn_hp$dropout, wd = cnn_hp$wd,
                    shift = round(cnn_hp$shift * sqrt(ncol(Xa)) / 64), X_hold = Xa[ho, ], y_hold = ya[ho], keep_best = TRUE)

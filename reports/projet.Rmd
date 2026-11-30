@@ -1,0 +1,248 @@
+---
+title: "SY19, projet 4 : détection de pneumonie sur radiographies thoraciques (PneumoniaMNIST)"
+subtitle: "Notebook de reproduction, UTC, automne 2026"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 2
+    number_sections: true
+    self_contained: true
+    code_folding: show
+params:
+  refaire: false
+---
+
+```{r setup, include = FALSE}
+# Rendu : Rscript -e 'rmarkdown::render("reports/projet.Rmd")' depuis la racine du dépôt.
+# Avec params$refaire = TRUE, chaque étape est réexécutée (environ 1 h sur un Mac M5, GPU MPS) :
+#   Rscript -e 'rmarkdown::render("reports/projet.Rmd", params = list(refaire = TRUE))'
+# Sinon les étapes longues sont affichées mais non réexécutées : on relit leurs sorties (reports/metrics, preds).
+knitr::opts_knit$set(root.dir = normalizePath(".."))
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, fig.align = "center", comment = "")
+REFAIRE <- params$refaire
+```
+
+Ce notebook contient **tout le code** du projet. Chaque étape est un script de `src/` inséré tel quel ci-dessous
+(`knitr` lit le fichier). Les étapes rapides (données, exploration, baselines) sont réexécutées à chaque rendu ;
+les étapes longues (grilles de validation croisée, réseaux de neurones, investigations) ne le sont que si
+`params$refaire = TRUE`, et le notebook relit sinon les métriques et prédictions qu'elles ont écrites. Les
+nombres affichés sont donc exactement ceux qu'a produits le code, et ceux du rapport PDF sont lus dans les mêmes
+fichiers.
+
+```{r outils}
+suppressMessages({ library(knitr); library(pROC) })
+rd  <- function(f) read.csv(file.path("reports/metrics", f))
+fig <- function(f) include_graphics(normalizePath(file.path("reports/figures", f)))
+tab <- function(x, ...) kable(x, digits = 3, format.args = list(decimal.mark = ","), ...)
+sessionInfo()$R.version$version.string
+```
+
+# Problème et données
+
+**Problème.** La pneumonie est la première cause infectieuse de décès chez l'enfant de moins de 5 ans dans le
+monde (OMS). Le diagnostic repose sur la radiographie thoracique, lue par un radiologue qui manque souvent là où
+la maladie est la plus fréquente. On veut classer une radiographie pédiatrique de face en **normale** ou
+**pneumonie**, et comprendre **ce qui détermine la performance** (résolution, nombre d'images) et **sur quoi
+s'appuient les modèles**.
+
+**Données.** PneumoniaMNIST (MedMNIST v2/v3 ; Yang et al., *Scientific Data* 10:41, 2023 ; licence CC BY 4.0),
+dérivé du jeu de Kermany et al. (*Cell* 172(5), 2018) : radiographies d'enfants de 1 à 5 ans du Guangzhou
+Women and Children's Medical Center. MedMNIST recadre au carré et redimensionne les images ; nous utilisons les
+versions 28, 64 et 128 pixels (niveaux de gris), téléchargées depuis Zenodo (record 10519652). Le découpage est
+celui de MedMNIST : le **test** est l'échantillon de test original de Kermany et al., la validation est tirée du
+même ensemble que le train.
+
+## Chargement (lecteur `.npy` en R pur)
+
+```{r, file = "src/p4_data.R", eval = FALSE}
+```
+
+```{r donnees}
+source("src/p4_data.R")
+for (r in P4_RES) { d <- load_p4(r); cat(sprintf("%3d px : %d images x %d pixels\n", r, nrow(d$X), ncol(d$X))) }
+```
+
+Tests de cohérence (tailles officielles, étiquettes, ordre des pixels identique entre résolutions) :
+
+```{r tests}
+testthat::test_file("tests/test_p4_data.R", reporter = "summary")
+```
+
+## Exploration
+
+```{r, file = "src/p4_explore.R"}
+```
+
+```{r explore-tab}
+tab(rd("p4_classes.csv"), caption = "Effectifs par jeu : le test est nettement moins déséquilibré (62,5 % contre 74,2 %).")
+tab(rd("p4_stats_classes.csv"), caption = "Intensité et contraste moyens par classe (train).")
+```
+
+```{r explore-fig, echo = FALSE, out.width = "90%"}
+fig("p4_exemples.png"); fig("p4_moyennes.png"); fig("p4_acp.png"); fig("p4_acp_composantes.png")
+```
+
+Les radiographies de pneumonie sont en moyenne **plus claires dans les champs pulmonaires** (opacités, rouge
+sur la carte de différence) et **moins contrastées**. La carte de différence montre aussi un effet de
+**cadrage** : chez les malades, les poumons occupent une plus grande part de l'image et le cou est moins
+visible (bandes bleues en haut). C'est le point de départ de l'investigation 2. L'ACP concentre 71 % de la
+variance dans 10 composantes et 92 % dans 100 : l'information est très redondante, ce qui justifie une
+réduction de dimension avant LDA, QDA et SVM.
+
+# Protocole expérimental
+
+```{r, file = "src/p4_eval.R"}
+```
+
+- **Résolution principale : 64 px** (4 096 variables). L'investigation 1 fait varier 28, 64 et 128 px.
+- **Sélection des hyperparamètres sur le train seulement :** validation croisée stratifiée à 5 plis (glmnet,
+  LDA/QDA, SVM) avec ACP et standardisation **réajustées dans chaque pli** ; erreur out-of-bag pour la forêt ;
+  hold-out stratifié de 20 % du train pour les réseaux (nombre d'époques par early stopping).
+- **Seuil de décision :** celui qui maximise l'indice de Youden sur la **validation officielle** (524 images).
+  En dépistage, sensibilité et spécificité comptent toutes les deux ; l'accuracy serait trompeuse avec 74 % de
+  pneumonies (classer tout en « pneumonie » donne 74 %).
+- **Test (624 images) :** évalué une seule fois, jamais utilisé pour choisir. Métriques : AUC avec IC à 95 %
+  de DeLong, sensibilité, spécificité, exactitude équilibrée.
+
+# Modèles
+
+## Baselines
+
+```{r, file = "src/p4_baselines.R", eval = REFAIRE}
+```
+
+Deux statistiques globales (intensité, contraste) donnent déjà une AUC proche de 0,84 : une partie du signal
+n'a rien à voir avec la forme des poumons.
+
+## Régression logistique pénalisée sur les pixels
+
+```{r, file = "src/p4_logit.R", eval = REFAIRE}
+```
+
+```{r logit-res, echo = FALSE, out.width = "70%"}
+tab(rd("p4_logit_selection.csv"), caption = "Lambda retenu (règle 1-SE) et AUC de validation croisée.")
+fig("p4_logit_coefs.png")
+```
+
+Le ridge répartit les poids sur des zones anatomiques lisibles : le haut des champs pulmonaires pousse vers
+« pneumonie », le cou, les épaules et le médiastin vers « normal ». Le lasso ne garde que 117 pixels épars :
+avec des pixels très corrélés, il en choisit un par groupe, et sa carte est illisible pour une AUC identique.
+
+## ACP + analyse discriminante
+
+```{r, file = "src/p4_da.R", eval = REFAIRE}
+```
+
+```{r da-res, echo = FALSE}
+tab(rd("p4_da_grille.csv"), caption = "AUC de validation croisée selon le nombre de composantes.")
+```
+
+## ACP + SVM à noyau RBF
+
+```{r, file = "src/p4_svm.R", eval = REFAIRE}
+```
+
+```{r svm-res, echo = FALSE}
+g <- rd("p4_svm_grille.csv"); tab(head(g[order(-g$auc_cv), ], 8), caption = "Grille SVM (8 meilleures combinaisons sur 27).")
+```
+
+## Random forest
+
+```{r, file = "src/p4_rf.R", eval = REFAIRE}
+```
+
+```{r rf-res, echo = FALSE, out.width = "45%"}
+tab(rd("p4_rf_grille.csv"), caption = "AUC out-of-bag selon mtry et la taille minimale des feuilles.")
+fig("p4_rf_importance.png")
+```
+
+## Réseaux de neurones (paquet R `torch`)
+
+```{r, file = "src/p4_nn.R"}
+```
+
+```{r, file = "src/p4_mlp.R", eval = REFAIRE}
+```
+
+```{r, file = "src/p4_cnn.R", eval = REFAIRE}
+```
+
+```{r nn-res, echo = FALSE, fig.width = 9, fig.height = 3.6}
+tab(rd("p4_mlp_grille.csv"), caption = "MLP : AUC hold-out (20 % du train) et époque optimale.")
+tab(rd("p4_cnn_grille.csv"), caption = "CNN : dropout, weight decay, translation aléatoire (pixels).")
+par(mfrow = c(1, 2))
+for (k in c("mlp", "cnn")) {
+  h <- readRDS(sprintf("reports/preds/p4_%s_courbes.rds", k))
+  matplot(sapply(h, identity), type = "l", lty = 1, col = seq_along(h), ylim = c(0.97, 1), xlab = "époque",
+          ylab = "AUC hold-out", main = toupper(k))
+}
+```
+
+Le dropout et la translation aléatoire n'améliorent pas l'AUC hold-out : avec des images de 64 px très
+homogènes et 3 766 exemples, le CNN de 23 000 paramètres ne surapprend pas en 30 époques, et le weight decay
+faible suffit. L'early stopping retient presque toujours les dernières époques ; les courbes sont plates
+au-delà de 15 époques.
+
+# Comparaison des modèles
+
+```{r, file = "src/p4_compare.R", eval = REFAIRE}
+```
+
+```{r compare-res, echo = FALSE}
+cmp <- rd("p4_comparaison.csv")
+tab(cmp, caption = "Validation et test. Seuil de Youden choisi sur la validation ; « oracle » : seuil de Youden choisi sur le test lui-même (non utilisable en pratique) ; p : test de DeLong apparié contre le meilleur modèle en validation.")
+tab(rd("p4_decalage_scores.csv"), caption = "CNN : médiane des scores et part au-dessus du seuil, par classe et par jeu.")
+```
+
+```{r compare-fig, echo = FALSE, out.width = "60%"}
+fig("p4_roc_test.png")
+```
+
+**Lecture.**
+
+1. Les meilleurs modèles en validation (SVM, CNN, forêt) ne sont **pas distinguables sur le test** (DeLong,
+   p > 0,3).
+2. Tous les modèles perdent 0,04 à 0,10 d'AUC entre validation et test, et surtout de la **spécificité** :
+   environ 30 % des radios normales du test dépassent le seuil choisi en validation, contre 3 % en validation.
+3. Le test vient d'une autre extraction que le train et la validation (Kermany et al.), dont les normaux
+   ressemblent davantage aux malades pour les modèles. Il s'agit donc d'un **décalage de distribution** et pas
+   d'un problème de seuil seul : avec le seuil oracle, l'exactitude équilibrée reste inférieure de 0,07 à 0,11
+   à celle de la validation.
+
+# Investigation 1 : de quelle résolution et de combien d'images a-t-on besoin ?
+
+```{r, file = "src/p4_invest_resolution.R", eval = REFAIRE}
+```
+
+```{r res-tab, echo = FALSE}
+r <- rd("p4_invest_resolution.csv")
+ag <- aggregate(cbind(auc_val, auc_test, secondes) ~ modele + res + frac, r, mean)
+ag$sd_test <- aggregate(auc_test ~ modele + res + frac, r, sd)$auc_test
+tab(ag[order(ag$modele, ag$res, ag$frac), ], row.names = FALSE, caption = "Moyenne sur 3 tirages stratifiés (écart-type de l'AUC test).")
+```
+
+```{r res-fig, echo = FALSE, out.width = "100%"}
+fig("rapport/fig3_resolution.png")
+```
+
+# Investigation 2 : les modèles regardent-ils les poumons ?
+
+```{r, file = "src/p4_invest_masque.R", eval = REFAIRE}
+```
+
+```{r masque-res, echo = FALSE, out.width = "100%"}
+tab(rd("p4_invest_masque_reapprentissage.csv"), caption = "Réapprentissage sur images masquées (zone remplacée par l'image moyenne du train).")
+tab(rd("p4_invest_masque_test.csv"), caption = "CNN principal, masquage au moment du test seulement.")
+tab(rd("p4_invest_saillance.csv"), caption = "Part de la saillance du CNN dans la zone centrale (60 % du côté, 35 % de la surface).")
+fig("p4_saillance.png"); fig("rapport/fig4b_masque.png")
+```
+
+# Figures du rapport
+
+```{r, file = "src/p4_figures_rapport.R", eval = REFAIRE}
+```
+
+```{r info}
+sessionInfo()
+```
