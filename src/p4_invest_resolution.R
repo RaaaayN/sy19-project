@@ -3,7 +3,9 @@
 # pour trois familles : ACP + SVM RBF, random forest, CNN. Hyperparamètres fixés à ceux retenus à 64 px
 # (étapes 7, 8, 10) : on mesure l'effet des données, pas celui d'un nouveau réglage.
 # Les résultats sont ajoutés ligne par ligne (reprise possible si le script est interrompu).
-# Rscript src/p4_invest_resolution.R
+# Rscript src/p4_invest_resolution.R            (tout le plan)
+# Rscript src/p4_invest_resolution.R 128 0.5 2  (une résolution, une fraction, un tirage : un processus par condition,
+#   pour que la mémoire GPU partagée d'Apple, que R libère mal, soit rendue au système entre deux conditions)
 suppressMessages({ library(e1071); library(ranger) })
 source("src/p4_eval.R"); source("src/p4_nn.R")
 OUT <- "reports/metrics/p4_invest_resolution.csv"
@@ -35,15 +37,21 @@ fit_cnn <- function(Xa, ya, Xb) {
   ho <- p4_holdout(ya); fi <- setdiff(seq_along(ya), ho)
   r <- p4_nn_train(Xa[fi, ], ya[fi], cnn = TRUE, epochs = 30, dropout = cnn_hp$dropout, wd = cnn_hp$wd,
                    shift = round(cnn_hp$shift * sqrt(ncol(Xa)) / 64), X_hold = Xa[ho, ], y_hold = ya[ho], keep_best = TRUE)
-  lapply(Xb, function(X) p4_nn_predict(r$net, X, TRUE))
+  out <- lapply(Xb, function(X) p4_nn_predict(r$net, X, TRUE))
+  rm(r); gc()          # libère la mémoire GPU (MPS) : sinon elle s'accumule d'un apprentissage à l'autre
+  out
 }
 fits <- list(svm_rbf = fit_svm, random_forest = fit_rf, cnn = fit_cnn)
 
-for (r in P4_RES) {
+args <- as.numeric(commandArgs(TRUE))
+RES <- if (length(args) >= 1) args[1] else P4_RES
+FRACS <- if (length(args) >= 2) args[2] else c(0.1, 0.25, 0.5, 1)
+TIRAGES <- if (length(args) >= 3) args[3] else 1:3
+for (r in RES) {
   d <- load_p4(r); itr <- which(d$split == "train")
   Xv <- d$X[d$split == "val", ]; Xt <- d$X[d$split == "test", ]
   yv <- d$y[d$split == "val"]; yt <- d$y[d$split == "test"]
-  for (f in c(0.1, 0.25, 0.5, 1)) for (s in 1:3) {
+  for (f in FRACS) for (s in TIRAGES) {
     i <- itr[sub_train(d$y[itr], f, s)]
     for (m in names(fits)) {
       if (is_done(m, r, f, s)) next

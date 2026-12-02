@@ -40,7 +40,7 @@ p4_shift <- function(x, shift) {
   torch_roll(x, shifts = c(dy, dx), dims = c(3, 4))
 }
 
-p4_nn_predict <- function(net, X, cnn, bs = 512) {
+p4_nn_predict <- function(net, X, cnn, bs = 128) {
   net$eval(); out <- numeric(0)
   with_no_grad(for (b in split(seq_len(nrow(X)), ceiling(seq_len(nrow(X)) / bs)))
     out <- c(out, as.numeric(torch_sigmoid(net(p4_tensor(X[b, , drop = FALSE], cnn)$to(device = P4_DEVICE)))$cpu())))
@@ -64,6 +64,9 @@ p4_nn_train <- function(X, y, cnn, epochs, h = 256, dropout = 0.3, wd = 0, lr = 
       loss <- nnf_binary_cross_entropy_with_logits(net(xb), yt[b, ])
       loss$backward(); opt$step()
     }
+    # Sur GPU Apple (mémoire unifiée), R ne voit pas la mémoire des tenseurs : sans gc() explicite, elle
+    # s'accumule jusqu'à saturer la RAM et le swap (constaté en 128 px).
+    invisible(gc(verbose = FALSE))
     if (!is.null(X_hold)) {
       hist[e] <- p4_auc(y_hold, p4_nn_predict(net, X_hold, cnn))
       if (verbose) cat(sprintf("  époque %2d  AUC hold-out %.4f\n", e, hist[e]))

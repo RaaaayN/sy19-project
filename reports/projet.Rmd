@@ -179,10 +179,12 @@ for (k in c("mlp", "cnn")) {
 }
 ```
 
-Le dropout et la translation aléatoire n'améliorent pas l'AUC hold-out : avec des images de 64 px très
-homogènes et 3 766 exemples, le CNN de 23 000 paramètres ne surapprend pas en 30 époques, et le weight decay
-faible suffit. L'early stopping retient presque toujours les dernières époques ; les courbes sont plates
-au-delà de 15 époques.
+Le dropout et la translation aléatoire n'améliorent pas l'AUC hold-out. Avec 3 766 images de 64 px très
+homogènes, le CNN d'environ 23 600 paramètres ne surapprend pas en 30 époques : sans augmentation, l'AUC
+hold-out finale est à moins de 0,002 de son maximum, et un weight decay léger suffit. Sans augmentation, elle gagne moins de 0,003 après l'époque 15. Avec
+la translation, la courbe est plus lente et plus bruitée (écarts de 0,01 d'une époque à l'autre), sans
+dépasser le niveau atteint sans augmentation. L'early stopping retient
+donc les dernières époques.
 
 # Comparaison des modèles
 
