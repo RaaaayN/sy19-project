@@ -118,7 +118,13 @@ fig("fig2_comparaison.png")
 fig("fig3_resolution.png")
 ```
 
-**Résultats.** INVEST1_RESULTATS
+**Résultats.**
+
+1. **Plus d'images aide, mais peu.** De 10 % (470 images) à 100 % du train (4 708), l'AUC test moyenne à 28 px gagne `r nb(a("cnn", 28, 1) - a("cnn", 28, 0.1), 2)` pour le CNN, `r nb(a("svm_rbf", 28, 1) - a("svm_rbf", 28, 0.1), 2)` pour le SVM et `r nb(a("random_forest", 28, 1) - a("random_forest", 28, 0.1), 2)` pour la forêt. Avec 470 images, tous les modèles sont déjà au-dessus de 0,91.
+2. **La résolution n'aide pas, et pénalise même le CNN.** Sur tout le train, le CNN passe de `r nb(a("cnn", 28, 1))` à 28 px à `r nb(a("cnn", 64, 1))` à 64 px et `r nb(a("cnn", 128, 1))` à 128 px. Le SVM (`r nb(a("svm_rbf", 28, 1))` à `r nb(a("svm_rbf", 128, 1))`) et la forêt (`r nb(a("random_forest", 28, 1))` à `r nb(a("random_forest", 128, 1))`) restent stables. Le CNN à 28 px est la meilleure configuration du plan.
+3. **Le décalage validation → test ne se réduit pas.** Sur tout le train, il reste de 0,035 à 0,045 d'AUC quels que soient le modèle et la résolution, et il est plus grand avec peu d'images.
+
+Le signal qui sépare les classes est donc grossier, visible dès 28 px, et ni les détails fins ni des données plus nombreuses du même hôpital ne corrigent le décalage du test. C'est cohérent avec l'hypothèse d'un signal global (cadrage, morphologie), testée ci-dessous. Les hyperparamètres étant fixés à 64 px, le CNN à 128 px est sans doute sous-réglé (30 époques, translation mise à l'échelle) ; 19 des 108 apprentissages, à 128 px, ont tourné sur GPU CUDA (Colab) plutôt que MPS ; refait sur les deux machines, un même CNN donne 0,913 et 0,941 d'AUC test, une variabilité du même ordre que celle entre tirages.
 
 # Investigation 2 : les modèles regardent-ils les poumons ?
 

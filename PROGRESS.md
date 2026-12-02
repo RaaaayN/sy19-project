@@ -11,7 +11,7 @@
 - [x] 9. MLP (torch) sur les pixels
 - [x] 10. CNN (torch) : dropout, weight decay, early stopping sur la validation
 - [x] 11. Comparaison des modèles (ROC, DeLong, confusion) et décalage validation/test
-- [ ] 12. Investigation 1 : résolution (28, 64, 128) x taille d'apprentissage (10 % à 100 %)
-- [ ] 13. Investigation 2 : le modèle regarde-t-il les poumons ? (masquage centre/bords, cartes de saillance)
-- [ ] 14. Notebook reports/projet.Rmd rendu en HTML, rapport PDF 6 pages, rapport.md
+- [x] 12. Investigation 1 : résolution (28, 64, 128) x taille d'apprentissage (10 % à 100 %)
+- [x] 13. Investigation 2 : le modèle regarde-t-il les poumons ? (masquage centre/bords, cartes de saillance)
+- [x] 14. Notebook reports/projet.Rmd rendu en HTML, rapport PDF 6 pages, rapport.md
 - [ ] 15. Archive zip du rendu, pull request vers main

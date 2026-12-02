@@ -11,6 +11,9 @@ output:
     code_folding: show
 params:
   refaire: false
+editor_options: 
+  markdown: 
+    wrap: 72
 ---
 
 ```{r setup, include = FALSE}
@@ -23,12 +26,15 @@ knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, fig.align =
 REFAIRE <- params$refaire
 ```
 
-Ce notebook contient **tout le code** du projet. Chaque étape est un script de `src/` inséré tel quel ci-dessous
-(`knitr` lit le fichier). Les étapes rapides (données, exploration, baselines) sont réexécutées à chaque rendu ;
-les étapes longues (grilles de validation croisée, réseaux de neurones, investigations) ne le sont que si
-`params$refaire = TRUE`, et le notebook relit sinon les métriques et prédictions qu'elles ont écrites. Les
-nombres affichés sont donc exactement ceux qu'a produits le code, et ceux du rapport PDF sont lus dans les mêmes
-fichiers.
+Ce notebook contient **tout le code** du projet. Chaque étape est un
+script de `src/` inséré tel quel ci-dessous (`knitr` lit le fichier).
+Les étapes rapides (données, exploration, baselines) sont réexécutées à
+chaque rendu ; les étapes longues (grilles de validation croisée,
+réseaux de neurones, investigations) ne le sont que si
+`params$refaire = TRUE`, et le notebook relit sinon les métriques et
+prédictions qu'elles ont écrites. Les nombres affichés sont donc
+exactement ceux qu'a produits le code, et ceux du rapport PDF sont lus
+dans les mêmes fichiers.
 
 ```{r outils}
 suppressMessages({ library(knitr); library(pROC) })
@@ -40,18 +46,23 @@ sessionInfo()$R.version$version.string
 
 # Problème et données
 
-**Problème.** La pneumonie est la première cause infectieuse de décès chez l'enfant de moins de 5 ans dans le
-monde (OMS). Le diagnostic repose sur la radiographie thoracique, lue par un radiologue qui manque souvent là où
-la maladie est la plus fréquente. On veut classer une radiographie pédiatrique de face en **normale** ou
-**pneumonie**, et comprendre **ce qui détermine la performance** (résolution, nombre d'images) et **sur quoi
-s'appuient les modèles**.
+**Problème.** La pneumonie est la première cause infectieuse de décès
+chez l'enfant de moins de 5 ans dans le monde (OMS). Le diagnostic
+repose sur la radiographie thoracique, lue par un radiologue qui manque
+souvent là où la maladie est la plus fréquente. On veut classer une
+radiographie pédiatrique de face en **normale** ou **pneumonie**, et
+comprendre **ce qui détermine la performance** (résolution, nombre
+d'images) et **sur quoi s'appuient les modèles**.
 
-**Données.** PneumoniaMNIST (MedMNIST v2/v3 ; Yang et al., *Scientific Data* 10:41, 2023 ; licence CC BY 4.0),
-dérivé du jeu de Kermany et al. (*Cell* 172(5), 2018) : radiographies d'enfants de 1 à 5 ans du Guangzhou
-Women and Children's Medical Center. MedMNIST recadre au carré et redimensionne les images ; nous utilisons les
-versions 28, 64 et 128 pixels (niveaux de gris), téléchargées depuis Zenodo (record 10519652). Le découpage est
-celui de MedMNIST : le **test** est l'échantillon de test original de Kermany et al., la validation est tirée du
-même ensemble que le train.
+**Données.** PneumoniaMNIST (MedMNIST v2/v3 ; Yang et al., *Scientific
+Data* 10:41, 2023 ; licence CC BY 4.0), dérivé du jeu de Kermany et al.
+(*Cell* 172(5), 2018) : radiographies d'enfants de 1 à 5 ans du
+Guangzhou Women and Children's Medical Center. MedMNIST recadre au carré
+et redimensionne les images ; nous utilisons les versions 28, 64 et 128
+pixels (niveaux de gris), téléchargées depuis Zenodo (record 10519652).
+Le découpage est celui de MedMNIST : le **test** est l'échantillon de
+test original de Kermany et al., la validation est tirée du même
+ensemble que le train.
 
 ## Chargement (lecteur `.npy` en R pur)
 
@@ -63,7 +74,8 @@ source("src/p4_data.R")
 for (r in P4_RES) { d <- load_p4(r); cat(sprintf("%3d px : %d images x %d pixels\n", r, nrow(d$X), ncol(d$X))) }
 ```
 
-Tests de cohérence (tailles officielles, étiquettes, ordre des pixels identique entre résolutions) :
+Tests de cohérence (tailles officielles, étiquettes, ordre des pixels
+identique entre résolutions) :
 
 ```{r tests}
 testthat::test_file("tests/test_p4_data.R", reporter = "summary")
@@ -83,27 +95,35 @@ tab(rd("p4_stats_classes.csv"), caption = "Intensité et contraste moyens par cl
 fig("p4_exemples.png"); fig("p4_moyennes.png"); fig("p4_acp.png"); fig("p4_acp_composantes.png")
 ```
 
-Les radiographies de pneumonie sont en moyenne **plus claires dans les champs pulmonaires** (opacités, rouge
-sur la carte de différence) et **moins contrastées**. La carte de différence montre aussi un effet de
-**cadrage** : chez les malades, les poumons occupent une plus grande part de l'image et le cou est moins
-visible (bandes bleues en haut). C'est le point de départ de l'investigation 2. L'ACP concentre 71 % de la
-variance dans 10 composantes et 92 % dans 100 : l'information est très redondante, ce qui justifie une
-réduction de dimension avant LDA, QDA et SVM.
+Les radiographies de pneumonie sont en moyenne **plus claires dans les
+champs pulmonaires** (opacités, rouge sur la carte de différence) et
+**moins contrastées**. La carte de différence montre aussi un effet de
+**cadrage** : chez les malades, les poumons occupent une plus grande
+part de l'image et le cou est moins visible (bandes bleues en haut).
+C'est le point de départ de l'investigation 2. L'ACP concentre 71 % de
+la variance dans 10 composantes et 92 % dans 100 : l'information est
+très redondante, ce qui justifie une réduction de dimension avant LDA,
+QDA et SVM.
 
 # Protocole expérimental
 
 ```{r, file = "src/p4_eval.R"}
 ```
 
-- **Résolution principale : 64 px** (4 096 variables). L'investigation 1 fait varier 28, 64 et 128 px.
-- **Sélection des hyperparamètres sur le train seulement :** validation croisée stratifiée à 5 plis (glmnet,
-  LDA/QDA, SVM) avec ACP et standardisation **réajustées dans chaque pli** ; erreur out-of-bag pour la forêt ;
-  hold-out stratifié de 20 % du train pour les réseaux (nombre d'époques par early stopping).
-- **Seuil de décision :** celui qui maximise l'indice de Youden sur la **validation officielle** (524 images).
-  En dépistage, sensibilité et spécificité comptent toutes les deux ; l'accuracy serait trompeuse avec 74 % de
-  pneumonies (classer tout en « pneumonie » donne 74 %).
-- **Test (624 images) :** évalué une seule fois, jamais utilisé pour choisir. Métriques : AUC avec IC à 95 %
-  de DeLong, sensibilité, spécificité, exactitude équilibrée.
+- **Résolution principale : 64 px** (4 096 variables). L'investigation 1
+  fait varier 28, 64 et 128 px.
+- **Sélection des hyperparamètres sur le train seulement :** validation
+  croisée stratifiée à 5 plis (glmnet, LDA/QDA, SVM) avec ACP et
+  standardisation **réajustées dans chaque pli** ; erreur out-of-bag
+  pour la forêt ; hold-out stratifié de 20 % du train pour les réseaux
+  (nombre d'époques par early stopping).
+- **Seuil de décision :** celui qui maximise l'indice de Youden sur la
+  **validation officielle** (524 images). En dépistage, sensibilité et
+  spécificité comptent toutes les deux ; l'accuracy serait trompeuse
+  avec 74 % de pneumonies (classer tout en « pneumonie » donne 74 %).
+- **Test (624 images) :** évalué une seule fois, jamais utilisé pour
+  choisir. Métriques : AUC avec IC à 95 % de DeLong, sensibilité,
+  spécificité, exactitude équilibrée.
 
 # Modèles
 
@@ -112,8 +132,9 @@ réduction de dimension avant LDA, QDA et SVM.
 ```{r, file = "src/p4_baselines.R", eval = REFAIRE}
 ```
 
-Deux statistiques globales (intensité, contraste) donnent déjà une AUC proche de 0,84 : une partie du signal
-n'a rien à voir avec la forme des poumons.
+Deux statistiques globales (intensité, contraste) donnent déjà une AUC
+proche de 0,84 : une partie du signal n'a rien à voir avec la forme des
+poumons.
 
 ## Régression logistique pénalisée sur les pixels
 
@@ -125,9 +146,11 @@ tab(rd("p4_logit_selection.csv"), caption = "Lambda retenu (règle 1-SE) et AUC 
 fig("p4_logit_coefs.png")
 ```
 
-Le ridge répartit les poids sur des zones anatomiques lisibles : le haut des champs pulmonaires pousse vers
-« pneumonie », le cou, les épaules et le médiastin vers « normal ». Le lasso ne garde que 117 pixels épars :
-avec des pixels très corrélés, il en choisit un par groupe, et sa carte est illisible pour une AUC identique.
+Le ridge répartit les poids sur des zones anatomiques lisibles : le haut
+des champs pulmonaires pousse vers « pneumonie », le cou, les épaules et
+le médiastin vers « normal ». Le lasso ne garde que 117 pixels épars :
+avec des pixels très corrélés, il en choisit un par groupe, et sa carte
+est illisible pour une AUC identique.
 
 ## ACP + analyse discriminante
 
@@ -179,12 +202,15 @@ for (k in c("mlp", "cnn")) {
 }
 ```
 
-Le dropout et la translation aléatoire n'améliorent pas l'AUC hold-out. Avec 3 766 images de 64 px très
-homogènes, le CNN d'environ 23 600 paramètres ne surapprend pas en 30 époques : sans augmentation, l'AUC
-hold-out finale est à moins de 0,002 de son maximum, et un weight decay léger suffit. Sans augmentation, elle gagne moins de 0,003 après l'époque 15. Avec
-la translation, la courbe est plus lente et plus bruitée (écarts de 0,01 d'une époque à l'autre), sans
-dépasser le niveau atteint sans augmentation. L'early stopping retient
-donc les dernières époques.
+Le dropout et la translation aléatoire n'améliorent pas l'AUC hold-out.
+Avec 3 766 images de 64 px très homogènes, le CNN d'environ 23 600
+paramètres ne surapprend pas en 30 époques : sans augmentation, l'AUC
+hold-out finale est à moins de 0,002 de son maximum, et un weight decay
+léger suffit. Sans augmentation, elle gagne moins de 0,003 après
+l'époque 15. Avec la translation, la courbe est plus lente et plus
+bruitée (écarts de 0,01 d'une époque à l'autre), sans dépasser le niveau
+atteint sans augmentation. L'early stopping retient donc les dernières
+époques.
 
 # Comparaison des modèles
 
@@ -203,14 +229,18 @@ fig("p4_roc_test.png")
 
 **Lecture.**
 
-1. Les meilleurs modèles en validation (SVM, CNN, forêt) ne sont **pas distinguables sur le test** (DeLong,
-   p > 0,3).
-2. Tous les modèles perdent 0,04 à 0,10 d'AUC entre validation et test, et surtout de la **spécificité** :
-   environ 30 % des radios normales du test dépassent le seuil choisi en validation, contre 3 % en validation.
-3. Le test vient d'une autre extraction que le train et la validation (Kermany et al.), dont les normaux
-   ressemblent davantage aux malades pour les modèles. Il s'agit donc d'un **décalage de distribution** et pas
-   d'un problème de seuil seul : avec le seuil oracle, l'exactitude équilibrée reste inférieure de 0,07 à 0,11
-   à celle de la validation.
+1.  Les meilleurs modèles en validation (SVM, CNN, forêt) ne sont **pas
+    distinguables sur le test** (DeLong, p \> 0,3).
+2.  Tous les modèles perdent 0,04 à 0,10 d'AUC entre validation et test,
+    et surtout de la **spécificité** : environ 30 % des radios normales
+    du test dépassent le seuil choisi en validation, contre 3 % en
+    validation.
+3.  Le test vient d'une autre extraction que le train et la validation
+    (Kermany et al.), dont les normaux ressemblent davantage aux malades
+    pour les modèles. Il s'agit donc d'un **décalage de distribution**
+    et pas d'un problème de seuil seul : avec le seuil oracle,
+    l'exactitude équilibrée reste inférieure de 0,07 à 0,11 à celle de
+    la validation.
 
 # Investigation 1 : de quelle résolution et de combien d'images a-t-on besoin ?
 
@@ -227,6 +257,13 @@ tab(ag[order(ag$modele, ag$res, ag$frac), ], row.names = FALSE, caption = "Moyen
 ```{r res-fig, echo = FALSE, out.width = "100%"}
 fig("rapport/fig3_resolution.png")
 ```
+
+**Lecture.**
+
+1. Passer de 10 % à 100 % du train gagne de 0,02 à 0,03 d'AUC test : avec 470 images, tous les modèles dépassent déjà 0,91.
+2. La résolution n'améliore rien : SVM et forêt sont stables, et le CNN baisse de 28 à 128 px (hyperparamètres fixés à 64 px, donc sans doute sous-réglé à 128 px). Le CNN à 28 px est la meilleure configuration.
+3. L'écart validation → test reste de 0,035 à 0,045 sur tout le train, quelle que soit la résolution : plus de données du même hôpital ou plus de détails ne corrigent pas le décalage. Le signal discriminant est grossier, ce qu'explore l'investigation 2.
+4. Reproductibilité : 19 des 108 apprentissages (128 px : CNN du tirage 3 à 25 %, fractions 50 % et 100 %) ont été exécutés sur GPU CUDA (Google Colab) au lieu du GPU Apple (MPS). Les AUC du CNN diffèrent d'une machine à l'autre : le CNN à 128 px, 25 %, tirage 3 donne 0,913 d'AUC test sur MPS et 0,941 sur CUDA, un écart du même ordre que la variabilité entre tirages.
 
 # Investigation 2 : les modèles regardent-ils les poumons ?
 
