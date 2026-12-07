@@ -1,0 +1,889 @@
+---
+title: "How to build a classifier that detects pneumonia on paediatric chest X-rays"
+subtitle: "SY19 project, reproducible R notebook (PneumoniaMNIST), Fall 2026"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 2
+    number_sections: true
+    self_contained: true
+    code_folding: show
+params:
+  rerun: false
+---
+
+```{r setup, include = FALSE}
+# How to render (from the folder that contains this file):
+#   Rscript -e 'rmarkdown::render("notebook_p4_en.Rmd")'
+#   Rscript -e 'rmarkdown::render("notebook_p4_en.Rmd", params = list(rerun = TRUE))'   # recompute everything
+# Inside the project repository the notebook sits in reports/ and works from the repository root;
+# on its own (for example extracted from the submission zip) it works from its own folder.
+ROOT <- if (dir.exists("../reports") && dir.exists("../src")) normalizePath("..") else normalizePath(".")
+knitr::opts_knit$set(root.dir = ROOT)
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, fig.align = "center", comment = "")
+RERUN <- isTRUE(params$rerun)
+# A long step runs when rerun = TRUE or when one of its output files is missing. Otherwise the notebook shows
+# its code and reads the results it wrote last time, so every number below comes from this code.
+todo <- function(...) RERUN || !all(file.exists(file.path(ROOT, c(...))))
+```
+
+This notebook contains **all the code** of the project, in the order of the report. It runs on its own: it
+downloads the data from Zenodo, trains every model, runs both investigations and writes the figures of the
+PDF report.
+
+Long steps (cross-validation grids, neural networks, the two investigations) save their results in
+`reports/metrics/` and `reports/preds/`. When these files already exist, the step is shown but not run again,
+and the notebook reads its saved results. Render with `params = list(rerun = TRUE)` to recompute everything
+(about 1 to 2 hours with a GPU; the CNN at 128 px needs about 16 GB of memory). The resumable steps
+(investigations) only compute the rows that are missing from their CSV file: delete that file to start over.
+
+**R packages:** `pROC`, `irlba`, `glmnet`, `MASS`, `e1071`, `ranger`, `torch`, `ggplot2`, `patchwork`, `knitr`.
+
+```{r packages}
+suppressMessages({
+  library(knitr); library(pROC); library(irlba); library(glmnet); library(MASS)
+  library(e1071); library(ranger); library(ggplot2); library(patchwork)
+})
+for (d in c("reports/metrics/p4_models", "reports/preds", "reports/figures/report_en"))
+  dir.create(d, recursive = TRUE, showWarnings = FALSE)
+rd  <- function(f) read.csv(file.path("reports/metrics", f))
+tab <- function(x, ...) kable(x, digits = 3, row.names = FALSE, ...)
+R.version.string
+```
+
+# Problem and dataset
+
+**Problem.** Pneumonia is the leading infectious cause of death in children under five. The diagnosis relies
+on a chest X-ray read by a radiologist, and radiologists are scarce where the disease is common. We classify a
+frontal paediatric chest X-ray as **normal** or **pneumonia**, and we ask what the classifiers actually rely on.
+
+**Data.** PneumoniaMNIST (MedMNIST v2/v3; Yang et al., *Scientific Data* 10:41, 2023; licence CC BY 4.0),
+derived from Kermany et al. (*Cell* 172(5), 2018): X-rays of children aged 1 to 5 from the Guangzhou Women and
+Children's Medical Center. MedMNIST crops the images to a square and downsamples them. We use the 28, 64 and
+128 px greyscale versions, downloaded from Zenodo (record 10519652). The split is the official MedMNIST one:
+the **test** set is the original test sample of Kermany et al., while validation is drawn from the same pool as
+training.
+
+## Loading the data (`.npy` reader in plain R)
+
+```{r data-functions}
+# Labels: 0 = normal, 1 = pneumonia. Official split: train 4,708, val 524, test 624.
+P4_DIR <- "data/medmnist"
+P4_URL <- "https://zenodo.org/records/10519652/files/pneumoniamnist%s.npz?download=1"
+P4_RES <- c(28, 64, 128)
+P4_SPLITS <- c("train", "val", "test")
+
+# Minimal .npy reader (format versions 1 to 3, uint8, C order): enough for the MedMNIST files.
+read_npy <- function(path) {
+  con <- file(path, "rb"); on.exit(close(con))
+  stopifnot(identical(readBin(con, "raw", 6), as.raw(c(0x93, charToRaw("NUMPY")))))
+  major <- readBin(con, "integer", 1, size = 1); readBin(con, "integer", 1, size = 1)
+  hlen <- readBin(con, "integer", 1, size = if (major == 1) 2 else 4, signed = FALSE, endian = "little")
+  h <- rawToChar(readBin(con, "raw", hlen))
+  if (!grepl("'descr': '\\|u1'", h) || grepl("'fortran_order': True", h)) stop("unsupported format: ", h)
+  dims <- as.integer(strsplit(gsub("[^0-9,]", "", sub(".*'shape': \\(([^)]*)\\).*", "\\1", h)), ",")[[1]])
+  v <- as.integer(readBin(con, "raw", prod(dims)))
+  list(v = v, dims = dims)
+}
+
+p4_npz <- function(res) file.path(P4_DIR, sprintf("pneumoniamnist%s.npz", if (res == 28) "" else paste0("_", res)))
+
+download_p4 <- function(res) {
+  f <- p4_npz(res)
+  if (!file.exists(f)) {
+    dir.create(P4_DIR, recursive = TRUE, showWarnings = FALSE)
+    options(timeout = max(600, getOption("timeout")))
+    download.file(sprintf(P4_URL, if (res == 28) "" else paste0("_", res)), f, mode = "wb", quiet = TRUE)
+  }
+  f
+}
+
+# Images as an n x (res*res) matrix: one row per image, pixels stored row by row (numpy C order).
+# The cache stores raw bytes (1 byte per pixel); values are converted to [0, 1] when read.
+load_p4 <- function(res = 64) {
+  cache <- file.path(P4_DIR, sprintf("p4_%d.rds", res))
+  if (!file.exists(cache)) {
+    tmp <- tempfile(); dir.create(tmp); on.exit(unlink(tmp, recursive = TRUE))
+    unzip(download_p4(res), exdir = tmp)
+    parts <- lapply(P4_SPLITS, function(s) {
+      im <- read_npy(file.path(tmp, paste0(s, "_images.npy")))
+      lb <- read_npy(file.path(tmp, paste0(s, "_labels.npy")))
+      stopifnot(im$dims[2] == res, im$dims[3] == res, lb$dims[1] == im$dims[1])
+      list(X = matrix(as.raw(im$v), nrow = im$dims[1], byrow = TRUE), y = lb$v, split = rep(s, im$dims[1]))
+    })
+    saveRDS(list(X = do.call(rbind, lapply(parts, `[[`, "X")), y = unlist(lapply(parts, `[[`, "y")),
+                 split = unlist(lapply(parts, `[[`, "split"))), cache)
+  }
+  d <- readRDS(cache)
+  X <- matrix(as.integer(d$X) / 255, nrow = nrow(d$X))
+  list(X = X, y = d$y, split = factor(d$split, P4_SPLITS), res = res)
+}
+
+# Pixel vector -> res x res matrix the right way up (image() needs a transpose and a flip).
+p4_img <- function(px, res = sqrt(length(px))) matrix(px, res, res, byrow = TRUE)
+p4_show <- function(px, ...) {
+  m <- p4_img(px)
+  image(t(m)[, nrow(m):1], col = gray.colors(256, 0, 1), axes = FALSE, asp = 1, useRaster = TRUE, ...)
+}
+p4_heat <- function(v, pal, main, sym = TRUE) {
+  s <- p4_img(v); z <- if (sym) c(-1, 1) * max(abs(s)) else range(s)
+  image(t(s)[, nrow(s):1], col = pal, zlim = z, axes = FALSE, asp = 1, main = main, useRaster = TRUE)
+}
+```
+
+```{r data-load}
+for (r in P4_RES) { d <- load_p4(r); cat(sprintf("%3d px: %d images x %d pixels\n", r, nrow(d$X), ncol(d$X))) }
+```
+
+Consistency checks: official sizes, binary labels, pixel values in [0, 1], and the same images in the same
+pixel order at every resolution.
+
+```{r data-checks}
+for (r in P4_RES) {
+  d <- load_p4(r)
+  stopifnot(as.vector(table(d$split)) == c(4708, 524, 624), ncol(d$X) == r * r,
+            setequal(unique(d$y), 0:1), min(d$X) >= 0, max(d$X) <= 1)
+}
+a <- load_p4(28); b <- load_p4(64); stopifnot(identical(a$y, b$y))
+small <- function(px) { m <- p4_img(px); m[round(seq(1, 64, length.out = 28)), round(seq(1, 64, length.out = 28))] }
+cors <- sapply(c(1, 2000, 5000), function(k) cor(as.vector(small(b$X[k, ])), as.vector(p4_img(a$X[k, ]))))
+# a wrong (transposed) pixel order correlates clearly less
+transp <- cor(as.vector(t(small(b$X[1, ]))), as.vector(p4_img(a$X[1, ])))
+stopifnot(all(cors > 0.9), transp < cors[1])
+cat("64 px downsampled vs 28 px, correlation:", round(cors, 3), "| transposed:", round(transp, 3), "\n")
+rm(a, b)
+```
+
+# Shared protocol
+
+* **Main resolution: 64 px** (4,096 variables). Investigation 2 also uses 28 and 128 px.
+* **Hyperparameters are chosen on the training set only:** stratified 5-fold cross-validation (glmnet,
+  LDA/QDA, SVM) with the PCA and the scaling **fitted again inside each fold**; out-of-bag error for the random
+  forest; a stratified 20 % hold-out of the training set for the neural networks (number of epochs by early
+  stopping).
+* **Decision threshold:** the one that maximises the Youden index (sensitivity + specificity - 1) on the
+  **official validation set** (524 images). Accuracy would be misleading with 74 % pneumonia: predicting
+  "pneumonia" for every image already gives 74 %.
+* **Test set (624 images):** used once, never to choose anything. Metrics: AUC with its 95 % DeLong
+  confidence interval, sensitivity, specificity, balanced accuracy, and a paired DeLong test between models.
+
+```{r protocol}
+P4_MAIN_RES <- 64
+P4_SEED <- 19
+
+p4_auc <- function(y, p) as.numeric(auc(roc(y, p, quiet = TRUE, direction = "<", levels = 0:1)))
+
+p4_metrics <- function(y, p, thr) {
+  r <- roc(y, p, quiet = TRUE, direction = "<", levels = 0:1); ci <- ci.auc(r, method = "delong")
+  yhat <- as.integer(p >= thr)
+  tp <- sum(yhat & y); fp <- sum(yhat & !y); fn <- sum(!yhat & y); tn <- sum(!yhat & !y)
+  sens <- tp / (tp + fn); spec <- tn / (tn + fp); prec <- if (tp + fp) tp / (tp + fp) else 0
+  data.frame(auc = ci[2], auc_bas = ci[1], auc_haut = ci[3], sensibilite = sens, specificite = spec,
+             exactitude_equilibree = (sens + spec) / 2, exactitude = (tp + tn) / length(y),
+             f1 = if (prec + sens) 2 * prec * sens / (prec + sens) else 0, seuil = thr,
+             tp = tp, fp = fp, fn = fn, tn = tn)
+}
+
+p4_youden <- function(y, p) {
+  r <- roc(y, p, quiet = TRUE, direction = "<", levels = 0:1)
+  as.numeric(coords(r, "best", best.method = "youden", ret = "threshold", transpose = FALSE)[1, 1])
+}
+
+# Stratified folds: the same share of pneumonia in every fold.
+p4_folds <- function(y, k = 5, seed = P4_SEED) {
+  set.seed(seed); f <- integer(length(y))
+  for (cl in unique(y)) { i <- which(y == cl); f[i] <- sample(rep_len(1:k, length(i))) }
+  f
+}
+
+# PCA fitted on Xtr only (irlba: first k components); returns the scores and a projector for new data.
+p4_pca <- function(Xtr, k) {
+  mu <- colMeans(Xtr)
+  s <- irlba(sweep(Xtr, 2, mu), nv = k, nu = 0)
+  proj <- function(X) sweep(X, 2, mu) %*% s$v
+  list(train = proj(Xtr), proj = proj, v = s$v, mu = mu, sdev = s$d / sqrt(nrow(Xtr) - 1))
+}
+
+# Generic cross-validation. fit(Xa, ya, Xb) returns probabilities on Xb. Returns the mean AUC over folds.
+p4_cv_auc <- function(X, y, fit, folds = p4_folds(y)) {
+  mean(sapply(sort(unique(folds)), function(f) {
+    a <- folds != f; p4_auc(y[!a], fit(X[a, , drop = FALSE], y[a], X[!a, , drop = FALSE]))
+  }))
+}
+
+# Saves the val/test probabilities and the metrics (Youden threshold chosen on validation).
+p4_save <- function(name, d, p_val, p_test, extra = list()) {
+  yv <- d$y[d$split == "val"]; yt <- d$y[d$split == "test"]
+  saveRDS(list(val = data.frame(y = yv, p = p_val), test = data.frame(y = yt, p = p_test)),
+          sprintf("reports/preds/p4_%s.rds", name))
+  thr <- p4_youden(yv, p_val)
+  m <- rbind(cbind(modele = name, jeu = "val", p4_metrics(yv, p_val, thr)),
+             cbind(modele = name, jeu = "test", p4_metrics(yt, p_test, thr)))
+  for (k in names(extra)) m[[k]] <- extra[[k]]
+  write.csv(m, sprintf("reports/metrics/p4_models/%s.csv", name), row.names = FALSE)
+  print(m[, c("modele", "jeu", "auc", "sensibilite", "specificite", "exactitude_equilibree", "seuil")], digits = 3)
+  invisible(m)
+}
+hp <- function(k) read.csv(sprintf("reports/metrics/p4_models/%s.csv", k))[1, ]
+```
+
+The CSV files keep the column names of the original code (`sensibilite` = sensitivity, `specificite` =
+specificity, `exactitude_equilibree` = balanced accuracy, `seuil` = threshold, `jeu` = set, `modele` = model).
+
+# Exploration
+
+```{r explore}
+d <- load_p4(P4_MAIN_RES); tr <- d$split == "train"
+cl <- as.data.frame.matrix(table(d$split, d$y)); names(cl) <- c("normal", "pneumonie")
+cl$split <- rownames(cl); cl$n <- cl$normal + cl$pneumonie; cl$taux_pneumonie <- cl$pneumonie / cl$n
+write.csv(cl[, c("split", "n", "normal", "pneumonie", "taux_pneumonie")], "reports/metrics/p4_classes.csv", row.names = FALSE)
+st <- data.frame(class = c("normal", "pneumonia")[d$y[tr] + 1], intensity = rowMeans(d$X[tr, ]),
+                 contrast = apply(d$X[tr, ], 1, sd))
+st <- aggregate(cbind(intensity, contrast) ~ class, st, mean)
+write.csv(setNames(st, c("classe", "intensite", "contraste")), "reports/metrics/p4_stats_classes.csv", row.names = FALSE)
+pc <- p4_pca(d$X[tr, ], 200)
+ve <- pc$sdev^2 / sum(apply(d$X[tr, ], 2, var))
+write.csv(data.frame(k = 1:200, variance_cumulee = cumsum(ve)), "reports/metrics/p4_acp_variance.csv", row.names = FALSE)
+tab(setNames(cl[, c("split", "n", "normal", "pneumonie", "taux_pneumonie")], c("set", "n", "normal", "pneumonia", "share of pneumonia")),
+    caption = "Images per set. The test set is much less imbalanced (62.5 % pneumonia against 74.2 %).")
+tab(st, caption = "Mean intensity and contrast per class (training set).")
+cat("cumulative variance for k = 10, 50, 100, 200 components:", round(cumsum(ve)[c(10, 50, 100, 200)], 3), "\n")
+```
+
+```{r explore-fig, fig.width = 10, fig.height = 5.5}
+h <- load_p4(128); set.seed(P4_SEED)
+ex <- c(sample(which(h$y == 0 & h$split == "train"), 4), sample(which(h$y == 1 & h$split == "train"), 4))
+par(mfrow = c(2, 4), mar = c(0.3, 0.3, 1.6, 0.3))
+for (i in ex) p4_show(h$X[i, ], main = c("normal", "pneumonia")[h$y[i] + 1])
+rm(h)
+```
+
+```{r explore-means, fig.width = 10, fig.height = 3.6}
+m0 <- colMeans(d$X[tr & d$y == 0, ]); m1 <- colMeans(d$X[tr & d$y == 1, ])
+par(mfrow = c(1, 3), mar = c(0.3, 0.3, 1.6, 0.3))
+p4_show(m0, main = "mean normal"); p4_show(m1, main = "mean pneumonia")
+p4_heat(m1 - m0, hcl.colors(101, "Blue-Red 3"), "pneumonia - normal")
+```
+
+```{r explore-pca, fig.width = 10, fig.height = 3.8}
+par(mfrow = c(1, 2), mar = c(4, 4, 1, 1))
+plot(cumsum(ve), type = "l", lwd = 2, xlab = "number of components", ylab = "cumulative explained variance", ylim = c(0, 1))
+abline(v = c(20, 50, 100), lty = 3, col = "grey50")
+plot(pc$train[, 1:2], col = adjustcolor(c("steelblue", "firebrick")[d$y[tr] + 1], 0.35), pch = 16, cex = 0.6, xlab = "PC1", ylab = "PC2")
+legend("topright", c("normal", "pneumonia"), col = c("steelblue", "firebrick"), pch = 16)
+```
+
+Pneumonia X-rays are on average **brighter in the lung fields** (opacities, red on the difference map) and
+**less contrasted**. The difference map also shows a **framing** effect: in sick children the lungs fill more
+of the image and the neck is less visible (blue band at the top). This is the starting point of
+investigation 1. Ten principal components hold about 71 % of the variance and 100 hold 92 %: the pixels are
+highly redundant, which is why we reduce the dimension before LDA, QDA and the SVM.
+
+# Models
+
+## Baselines
+
+Majority class (always "pneumonia", AUC 0.5 by construction) and a logistic regression on two global
+statistics, the mean intensity and the contrast of each image.
+
+```{r baselines, eval = todo("reports/metrics/p4_models/majoritaire.csv", "reports/metrics/p4_models/intensite_contraste.csv")}
+s <- d$split
+p4_save("majoritaire", d, rep(mean(d$y[s == "train"]), sum(s == "val")), rep(mean(d$y[s == "train"]), sum(s == "test")))
+g <- data.frame(y = d$y, intensite = rowMeans(d$X), contraste = apply(d$X, 1, sd))
+fit <- glm(y ~ intensite + contraste, binomial, g[s == "train", ])
+print(summary(fit)$coefficients)
+p4_save("intensite_contraste", d, predict(fit, g[s == "val", ], type = "response"),
+        predict(fit, g[s == "test", ], type = "response"))
+```
+
+Two global statistics already give a test AUC of about 0.83: part of the signal has nothing to do with the
+shape of the lungs.
+
+## Penalised logistic regression on the pixels
+
+Ridge (`alpha = 0`) and lasso (`alpha = 1`) on the 4,096 pixels; $\lambda$ by stratified 5-fold
+cross-validation on the AUC, with the 1-SE rule (largest $\lambda$ within one standard error of the best).
+
+```{r logit, eval = todo("reports/metrics/p4_logit_selection.csv", "reports/preds/p4_ridge_coefs.rds", "reports/preds/p4_lasso_coefs.rds")}
+tr <- d$split == "train"; va <- d$split == "val"; te <- d$split == "test"
+folds <- p4_folds(d$y[tr]); res <- list()
+for (name in c("ridge", "lasso")) {
+  set.seed(P4_SEED)
+  cv <- cv.glmnet(d$X[tr, ], d$y[tr], family = "binomial", alpha = c(ridge = 0, lasso = 1)[[name]],
+                  foldid = folds, type.measure = "auc")
+  i <- which(cv$lambda == cv$lambda.1se)
+  cat(name, ": lambda.1se =", signif(cv$lambda.1se, 3), " CV AUC =", round(cv$cvm[i], 4), " non-zero =", cv$nzero[i], "\n")
+  res[[name]] <- data.frame(modele = name, lambda = cv$lambda.1se, auc_cv = cv$cvm[i], non_nuls = cv$nzero[i])
+  pr <- function(m) as.numeric(predict(cv, d$X[m, ], s = "lambda.1se", type = "response"))
+  p4_save(name, d, pr(va), pr(te), extra = list(lambda = cv$lambda.1se, auc_cv = cv$cvm[i]))
+  saveRDS(as.numeric(coef(cv, s = "lambda.1se"))[-1], sprintf("reports/preds/p4_%s_coefs.rds", name))
+}
+write.csv(do.call(rbind, res), "reports/metrics/p4_logit_selection.csv", row.names = FALSE)
+```
+
+```{r logit-res, fig.width = 8, fig.height = 4}
+tab(rd("p4_logit_selection.csv"), caption = "Selected lambda (1-SE rule), cross-validated AUC and number of non-zero pixels.")
+par(mfrow = c(1, 2), mar = c(0.3, 0.3, 1.6, 0.3))
+for (name in c("ridge", "lasso"))
+  p4_heat(readRDS(sprintf("reports/preds/p4_%s_coefs.rds", name)), hcl.colors(101, "Blue-Red 3"), paste(name, "coefficients"))
+```
+
+The ridge spreads its weights over readable anatomical areas: the upper lung fields push towards pneumonia,
+the neck, shoulders and mediastinum towards normal. The lasso keeps about a hundred scattered pixels: with
+strongly correlated pixels it picks one per group, and its map cannot be read, for the same AUC.
+
+## PCA + discriminant analysis (LDA, QDA)
+
+The number of components $k$ is chosen by stratified 5-fold cross-validation, with the PCA fitted again in
+each fold. With more pixels (4,096) than normal images (about 1,200), LDA and QDA cannot estimate their
+covariance matrices on raw pixels.
+
+```{r da, eval = todo("reports/metrics/p4_da_grille.csv", "reports/metrics/p4_models/lda.csv", "reports/metrics/p4_models/qda.csv")}
+tr <- d$split == "train"; Xtr <- d$X[tr, ]; ytr <- d$y[tr]; folds <- p4_folds(ytr)
+da_fit <- function(method, k) function(Xa, ya, Xb) {
+  pc <- p4_pca(Xa, k); m <- method(pc$train, factor(ya))
+  predict(m, pc$proj(Xb))$posterior[, "1"]
+}
+grid <- rbind(data.frame(modele = "lda", k = c(5, 10, 20, 50, 100, 200)),
+              data.frame(modele = "qda", k = c(5, 10, 20, 50, 100)))
+grid$auc_cv <- mapply(function(m, k) p4_cv_auc(Xtr, ytr, da_fit(if (m == "lda") lda else qda, k), folds), grid$modele, grid$k)
+print(grid); write.csv(grid, "reports/metrics/p4_da_grille.csv", row.names = FALSE)
+for (m in c("lda", "qda")) {
+  g <- grid[grid$modele == m, ]; k <- g$k[which.max(g$auc_cv)]
+  f <- da_fit(if (m == "lda") lda else qda, k)
+  p4_save(m, d, f(Xtr, ytr, d$X[d$split == "val", ]), f(Xtr, ytr, d$X[d$split == "test", ]), extra = list(k = k, auc_cv = max(g$auc_cv)))
+}
+```
+
+```{r da-res}
+tab(rd("p4_da_grille.csv"), caption = "Cross-validated AUC by number of principal components.")
+```
+
+## PCA + RBF SVM
+
+Grid over the number of components $k$, the cost $C$ and the kernel width ($\gamma$ relative to $k$), 27
+combinations, by stratified 5-fold cross-validation with the PCA and the scaling fitted in each fold. The score
+is the SVM decision value, which is enough for the AUC since the threshold is chosen on validation.
+
+```{r svm, eval = todo("reports/metrics/p4_svm_grille.csv", "reports/metrics/p4_models/svm_rbf.csv")}
+tr <- d$split == "train"; Xtr <- d$X[tr, ]; ytr <- d$y[tr]; folds <- p4_folds(ytr)
+svm_fit <- function(k, C, gamma) function(Xa, ya, Xb) {
+  pc <- p4_pca(Xa, k); s <- apply(pc$train, 2, sd)
+  m <- svm(scale(pc$train, FALSE, s), factor(ya, 0:1), kernel = "radial", cost = C, gamma = gamma / k, scale = FALSE)
+  dv <- attr(predict(m, scale(pc$proj(Xb), FALSE, s), decision.values = TRUE), "decision.values")
+  if (colnames(dv) == "0/1") -dv[, 1] else dv[, 1]     # oriented towards class 1 (pneumonia)
+}
+grid <- expand.grid(k = c(20, 50, 100), C = c(1, 10, 100), gamma = c(0.25, 1, 4))
+grid$auc_cv <- sapply(seq_len(nrow(grid)), function(i) p4_cv_auc(Xtr, ytr, svm_fit(grid$k[i], grid$C[i], grid$gamma[i]), folds))
+write.csv(grid, "reports/metrics/p4_svm_grille.csv", row.names = FALSE)
+b <- grid[which.max(grid$auc_cv), ]; f <- svm_fit(b$k, b$C, b$gamma)
+p4_save("svm_rbf", d, f(Xtr, ytr, d$X[d$split == "val", ]), f(Xtr, ytr, d$X[d$split == "test", ]),
+        extra = list(k = b$k, C = b$C, gamma_relatif = b$gamma, auc_cv = b$auc_cv))
+```
+
+```{r svm-res}
+g <- rd("p4_svm_grille.csv")
+tab(head(g[order(-g$auc_cv), ], 8), caption = "SVM grid: the 8 best of 27 combinations (gamma is relative: gamma / k).")
+```
+
+## Random forest
+
+`mtry` and the minimum leaf size are chosen with the out-of-bag AUC on the training set (500 trees); the final
+forest has 1,000 trees.
+
+```{r rf, eval = todo("reports/metrics/p4_rf_grille.csv", "reports/metrics/p4_models/random_forest.csv", "reports/preds/p4_rf_importance.rds")}
+tr <- d$split == "train"
+df <- function(m) { x <- as.data.frame(d$X[m, ]); names(x) <- paste0("px", seq_len(ncol(x))); x }
+Xtr <- df(tr); ytr <- factor(d$y[tr], 0:1)
+grid <- expand.grid(mtry = c(16, 64, 256, 1024), min_node = c(1, 10, 50))
+grid$auc_oob <- sapply(seq_len(nrow(grid)), function(i) {
+  m <- ranger(x = Xtr, y = ytr, num.trees = 500, mtry = grid$mtry[i], min.node.size = grid$min_node[i],
+              probability = TRUE, seed = P4_SEED, num.threads = 8)
+  p4_auc(d$y[tr], m$predictions[, "1"])
+})
+write.csv(grid, "reports/metrics/p4_rf_grille.csv", row.names = FALSE)
+b <- grid[which.max(grid$auc_oob), ]
+m <- ranger(x = Xtr, y = ytr, num.trees = 1000, mtry = b$mtry, min.node.size = b$min_node, probability = TRUE,
+            importance = "impurity", seed = P4_SEED, num.threads = 8)
+pr <- function(s) predict(m, df(d$split == s))$predictions[, "1"]
+p4_save("random_forest", d, pr("val"), pr("test"), extra = list(mtry = b$mtry, min_node = b$min_node, auc_oob = b$auc_oob))
+saveRDS(m$variable.importance, "reports/preds/p4_rf_importance.rds")
+```
+
+```{r rf-res, fig.width = 4.5, fig.height = 4.5}
+tab(rd("p4_rf_grille.csv"), caption = "Out-of-bag AUC by mtry and minimum leaf size.")
+par(mar = c(0.3, 0.3, 1.6, 0.3))
+p4_heat(readRDS("reports/preds/p4_rf_importance.rds"), hcl.colors(100, "YlOrRd", rev = TRUE), "pixel importance (Gini impurity)", sym = FALSE)
+```
+
+## Neural networks (R package `torch`)
+
+Tuning uses a stratified 20 % hold-out **inside the training set** to choose the hyperparameters and the
+number of epochs (early stopping). The official validation set stays reserved for the threshold and the test
+set for the final evaluation. The CNN uses a global average pooling, so the same network works at 28, 64 or
+128 px.
+
+```{r nn-functions}
+suppressMessages(library(torch))
+P4_DEVICE <- if (backends_mps_is_available()) torch_device("mps") else if (cuda_is_available()) torch_device("cuda") else torch_device("cpu")
+
+p4_holdout <- function(y, frac = 0.2, seed = 19) {
+  set.seed(seed); unlist(lapply(split(seq_along(y), y), function(i) sample(i, round(frac * length(i)))))
+}
+
+# MLP on the pixels: two ReLU hidden layers with dropout.
+p4_mlp <- function(p, h, dropout) nn_sequential(
+  nn_linear(p, h), nn_relu(), nn_dropout(dropout), nn_linear(h, h), nn_relu(), nn_dropout(dropout), nn_linear(h, 1))
+
+# CNN: 3 blocks conv 3x3 -> batch norm -> ReLU -> max pooling, then global average pooling, dropout, logit.
+p4_cnn <- nn_module(
+  initialize = function(dropout = 0.3, ch = c(16, 32, 64)) {
+    blk <- function(i, o) nn_sequential(nn_conv2d(i, o, 3, padding = 1), nn_batch_norm2d(o), nn_relu(), nn_max_pool2d(2))
+    self$f <- nn_sequential(blk(1, ch[1]), blk(ch[1], ch[2]), blk(ch[2], ch[3]))
+    self$drop <- nn_dropout(dropout); self$out <- nn_linear(ch[3], 1)
+  },
+  forward = function(x) {
+    z <- self$f(x)
+    self$out(self$drop(torch_flatten(nnf_adaptive_avg_pool2d(z, c(1, 1)), start_dim = 2)))
+  })
+
+# X: n x p matrix (pixels in [0, 1]). For the CNN, reshaped to an n x 1 x res x res tensor (row by row).
+p4_tensor <- function(X, cnn) {
+  t <- torch_tensor(X, dtype = torch_float())
+  if (cnn) { r <- as.integer(sqrt(ncol(X))); t <- t$view(c(nrow(X), 1L, r, r)) }
+  t
+}
+
+# Light augmentation for the CNN: random translation of +-shift pixels. No left-right flip: the heart is on
+# the left, and a flipped X-ray is not a plausible X-ray.
+p4_shift <- function(x, shift) {
+  if (shift == 0) return(x)
+  dx <- sample(-shift:shift, 1); dy <- sample(-shift:shift, 1)
+  torch_roll(x, shifts = c(dy, dx), dims = c(3, 4))
+}
+
+p4_nn_predict <- function(net, X, cnn, bs = 128) {
+  net$eval(); out <- numeric(0)
+  with_no_grad(for (b in split(seq_len(nrow(X)), ceiling(seq_len(nrow(X)) / bs)))
+    out <- c(out, as.numeric(torch_sigmoid(net(p4_tensor(X[b, , drop = FALSE], cnn)$to(device = P4_DEVICE)))$cpu())))
+  out
+}
+
+# Trains a network (Adam, binary cross-entropy). With X_hold: hold-out AUC after each epoch, and with
+# keep_best = TRUE the weights of the best epoch are kept.
+p4_nn_train <- function(X, y, cnn, epochs, h = 256, dropout = 0.3, wd = 0, lr = 1e-3, bs = 64, shift = 0,
+                        X_hold = NULL, y_hold = NULL, keep_best = FALSE, seed = 19) {
+  set.seed(seed); torch_manual_seed(seed)
+  net <- (if (cnn) p4_cnn(dropout) else p4_mlp(ncol(X), h, dropout))$to(device = P4_DEVICE)
+  opt <- optim_adam(net$parameters, lr = lr, weight_decay = wd)
+  Xt <- p4_tensor(X, cnn)$to(device = P4_DEVICE); yt <- torch_tensor(y, dtype = torch_float())$unsqueeze(2)$to(device = P4_DEVICE)
+  hist <- numeric(0); best <- -Inf; best_state <- NULL
+  for (e in seq_len(epochs)) {
+    net$train()
+    for (b in split(sample(nrow(X)), ceiling(seq_len(nrow(X)) / bs))) {
+      xb <- Xt[b, ..]; if (cnn) xb <- p4_shift(xb, shift)
+      opt$zero_grad()
+      loss <- nnf_binary_cross_entropy_with_logits(net(xb), yt[b, ])
+      loss$backward(); opt$step()
+    }
+    # On Apple GPUs (unified memory) R does not see the memory held by tensors: without an explicit gc()
+    # it piles up until RAM and swap are full (seen at 128 px).
+    invisible(gc(verbose = FALSE))
+    if (!is.null(X_hold)) {
+      hist[e] <- p4_auc(y_hold, p4_nn_predict(net, X_hold, cnn))
+      if (keep_best && hist[e] > best) { best <- hist[e]; best_state <- lapply(net$state_dict(), function(t) t$clone()) }
+    }
+  }
+  if (keep_best && !is.null(best_state)) net$load_state_dict(best_state)
+  list(net = net, hist = hist)
+}
+cat("torch device:", P4_DEVICE$type, "\n")
+```
+
+**MLP.** Hidden size, dropout and weight decay on the hold-out (60 epochs), then a final fit on the whole
+training set with the selected number of epochs.
+
+```{r mlp, eval = todo("reports/metrics/p4_mlp_grille.csv", "reports/metrics/p4_models/mlp.csv", "reports/preds/p4_mlp_courbes.rds")}
+itr <- which(d$split == "train"); X <- d$X; y <- d$y
+ho <- itr[p4_holdout(y[itr])]; fi <- setdiff(itr, ho)
+grid <- expand.grid(h = c(64, 256), dropout = c(0, 0.5), wd = c(0, 1e-3))
+hists <- lapply(seq_len(nrow(grid)), function(i)
+  p4_nn_train(X[fi, ], y[fi], cnn = FALSE, epochs = 60, h = grid$h[i], dropout = grid$dropout[i], wd = grid$wd[i],
+              X_hold = X[ho, ], y_hold = y[ho])$hist)
+grid$auc_holdout <- sapply(hists, max); grid$epoques <- sapply(hists, which.max)
+write.csv(grid, "reports/metrics/p4_mlp_grille.csv", row.names = FALSE)
+saveRDS(hists, "reports/preds/p4_mlp_courbes.rds")
+b <- grid[which.max(grid$auc_holdout), ]
+fin <- p4_nn_train(X[itr, ], y[itr], cnn = FALSE, epochs = b$epoques, h = b$h, dropout = b$dropout, wd = b$wd)
+p4_save("mlp", d, p4_nn_predict(fin$net, X[d$split == "val", ], FALSE), p4_nn_predict(fin$net, X[d$split == "test", ], FALSE),
+        extra = list(h = b$h, dropout = b$dropout, wd = b$wd, epoques = b$epoques, auc_holdout = b$auc_holdout))
+```
+
+**CNN.** Complexity control as in lecture 13: dropout, weight decay, random translation and early stopping
+(30 epochs), on the same hold-out; final fit on the whole training set.
+
+```{r cnn, eval = todo("reports/metrics/p4_cnn_grille.csv", "reports/metrics/p4_models/cnn.csv", "reports/preds/p4_cnn.pt", "reports/preds/p4_cnn_courbes.rds")}
+itr <- which(d$split == "train"); X <- d$X; y <- d$y
+ho <- itr[p4_holdout(y[itr])]; fi <- setdiff(itr, ho)
+grid <- expand.grid(dropout = c(0, 0.5), wd = c(0, 1e-3), shift = c(0, 4))
+hists <- lapply(seq_len(nrow(grid)), function(i)
+  p4_nn_train(X[fi, ], y[fi], cnn = TRUE, epochs = 30, dropout = grid$dropout[i], wd = grid$wd[i],
+              shift = grid$shift[i], X_hold = X[ho, ], y_hold = y[ho])$hist)
+grid$auc_holdout <- sapply(hists, max); grid$epoques <- sapply(hists, which.max)
+write.csv(grid, "reports/metrics/p4_cnn_grille.csv", row.names = FALSE)
+saveRDS(hists, "reports/preds/p4_cnn_courbes.rds")
+b <- grid[which.max(grid$auc_holdout), ]
+fin <- p4_nn_train(X[itr, ], y[itr], cnn = TRUE, epochs = b$epoques, dropout = b$dropout, wd = b$wd, shift = b$shift)
+torch_save(fin$net, "reports/preds/p4_cnn.pt")
+p4_save("cnn", d, p4_nn_predict(fin$net, X[d$split == "val", ], TRUE), p4_nn_predict(fin$net, X[d$split == "test", ], TRUE),
+        extra = list(dropout = b$dropout, wd = b$wd, shift = b$shift, epoques = b$epoques, auc_holdout = b$auc_holdout))
+```
+
+```{r nn-res, fig.width = 9, fig.height = 3.6}
+tab(rd("p4_mlp_grille.csv"), caption = "MLP: hold-out AUC (20 % of the training set) and best epoch.")
+tab(rd("p4_cnn_grille.csv"), caption = "CNN: dropout, weight decay, random translation (pixels).")
+par(mfrow = c(1, 2), mar = c(4, 4, 2, 1))
+for (k in c("mlp", "cnn")) {
+  h <- readRDS(sprintf("reports/preds/p4_%s_courbes.rds", k))
+  matplot(sapply(h, identity), type = "l", lty = 1, col = seq_along(h), ylim = c(0.97, 1), xlab = "epoch",
+          ylab = "hold-out AUC", main = toupper(k))
+}
+```
+
+Dropout and random translation do not improve the hold-out AUC. With 3,766 homogeneous 64 px images, the CNN
+(about 23,600 parameters) does not overfit in 30 epochs, and a light weight decay is enough.
+
+# Model comparison
+
+Validation and test metrics, a threshold-free "oracle" (Youden threshold chosen on the test set itself, not
+available in practice), and a paired DeLong test against the best model **on validation** (the test set is
+never used to choose).
+
+```{r compare}
+ORDRE <- c("majoritaire", "intensite_contraste", "ridge", "lasso", "lda", "qda", "svm_rbf", "random_forest", "mlp", "cnn")
+cmp <- do.call(rbind, lapply(ORDRE, function(m) read.csv(sprintf("reports/metrics/p4_models/%s.csv", m))[, 1:15]))
+wide <- merge(cmp[cmp$jeu == "val", c("modele", "auc", "exactitude_equilibree")],
+              cmp[cmp$jeu == "test", c("modele", "auc", "auc_bas", "auc_haut", "sensibilite", "specificite", "exactitude_equilibree", "seuil")],
+              by = "modele", suffixes = c("_val", "_test"))
+wide <- wide[match(ORDRE, wide$modele), ]
+pr <- lapply(setNames(ORDRE, ORDRE), function(m) readRDS(sprintf("reports/preds/p4_%s.rds", m)))
+wide$exactitude_equilibree_oracle <- sapply(wide$modele, function(m) {
+  t <- pr[[m]]$test; p4_metrics(t$y, t$p, p4_youden(t$y, t$p))$exactitude_equilibree })
+best <- wide$modele[which.max(ifelse(wide$modele == "majoritaire", -Inf, wide$auc_val))]
+roc_t <- function(m) roc(pr[[m]]$test$y, pr[[m]]$test$p, quiet = TRUE, direction = "<", levels = 0:1)
+wide$p_delong_vs_meilleur <- sapply(wide$modele, function(m)
+  if (m %in% c(best, "majoritaire")) NA else roc.test(roc_t(best), roc_t(m), method = "delong", paired = TRUE)$p.value)
+write.csv(wide, "reports/metrics/p4_comparaison.csv", row.names = FALSE)
+conf <- do.call(rbind, lapply(c("lasso", "svm_rbf", "random_forest", "cnn"), function(m)
+  cmp[cmp$modele == m & cmp$jeu == "test", c("modele", "tp", "fp", "fn", "tn")]))
+write.csv(conf, "reports/metrics/p4_confusion_test.csv", row.names = FALSE)
+# Shift: CNN scores per class, validation against test
+dist <- do.call(rbind, lapply(c("val", "test"), function(j)
+  data.frame(jeu = j, classe = c("normal", "pneumonie")[pr$cnn[[j]]$y + 1], p = pr$cnn[[j]]$p)))
+q <- aggregate(p ~ jeu + classe, dist, function(x) c(mediane = median(x), part_sup_seuil = mean(x >= wide$seuil[wide$modele == "cnn"])))
+q <- do.call(data.frame, q)
+write.csv(q, "reports/metrics/p4_decalage_scores.csv", row.names = FALSE)
+cat("best model on validation:", best, "\n")
+show <- wide; names(show) <- c("model", "val AUC", "val bal. acc.", "test AUC", "CI low", "CI high", "sensitivity",
+                               "specificity", "test bal. acc.", "threshold", "oracle bal. acc.", "DeLong p")
+tab(show, caption = "Validation and test results (threshold chosen on validation).")
+tab(setNames(q, c("set", "class", "median score", "share above threshold")), caption = "CNN: median score and share of images above the threshold, per class and set.")
+```
+
+```{r compare-roc, fig.width = 6, fig.height = 5.6}
+cols <- c(ridge = "grey60", lasso = "#7b3294", lda = "#a6611a", svm_rbf = "#e66101", random_forest = "#1b9e77", mlp = "#2c7bb6", cnn = "#d7191c")
+plot(roc_t("cnn"), col = cols["cnn"], lwd = 2, legacy.axes = TRUE, main = "ROC curves on the test set (624 images)")
+for (m in setdiff(names(cols), "cnn")) plot(roc_t(m), col = cols[m], lwd = 1.5, add = TRUE)
+legend("bottomright", sprintf("%s (AUC %.3f)", names(cols), sapply(names(cols), function(m) wide$auc_test[wide$modele == m])),
+       col = cols, lwd = 2, cex = 0.85)
+```
+
+**Reading.** The best three models on validation (SVM, random forest, CNN) cannot be told apart on the test
+set (DeLong p > 0.3). Every model loses 0.04 to 0.10 AUC from validation to test, mostly in **specificity**:
+about 30 % of the normal test X-rays fall above the threshold chosen on validation, against 3 % on
+validation. Even with the oracle threshold, the balanced accuracy stays 0.07 to 0.11 below its validation
+value: this is a **distribution shift** between the two extractions, not only a threshold problem.
+
+# Investigation 1: does the classifier detect the disease, or something else?
+
+**Question.** The difference of the class means and the drop on the test set suggest *shortcut learning*: the
+models may use cues that go along with the label without being the disease (framing, body shape, acquisition
+conditions).
+
+**Experiments.**
+
+* **(A) Retraining on masked images.** A region of each image is replaced by the mean training image, at
+  training and at test time, and the SVM (one run) and the CNN (three initialisations) are retrained. Five
+  variants: full image; centre only (central square, 60 % of the side); periphery only; the four corners only
+  (squares of 15 % of the side, outside the chest); the top strip only (12 % of the height: neck and
+  shoulders).
+* **(B) Masking at test time only**, on the main CNN trained on full images: which regions does *this* model
+  depend on?
+* **(C) Saliency** of the main CNN: $|\partial\,\text{logit} / \partial\,\text{pixel}|$ averaged over the
+  test set, and its share in the central region.
+
+```{r mask-setup}
+r <- P4_MAIN_RES; tr <- d$split == "train"
+svm_hp <- hp("svm_rbf"); cnn_hp <- hp("cnn")
+b <- round(0.2 * r); ij <- expand.grid(col = 1:r, row = 1:r)          # col varies fastest = C order
+centre <- ij$row > b & ij$row <= r - b & ij$col > b & ij$col <= r - b
+cc <- round(0.15 * r); coins <- (ij$row <= cc | ij$row > r - cc) & (ij$col <= cc | ij$col > r - cc)
+haut <- ij$row <= round(0.12 * r)
+mu <- colMeans(d$X[tr, ])
+masque <- function(X, zone) { X[, zone] <- rep(mu[zone], each = nrow(X)); X }
+variantes <- list(complete = function(X) X, centre_seul = function(X) masque(X, !centre),
+                  peripherie_seule = function(X) masque(X, centre), coins_seuls = function(X) masque(X, !coins),
+                  haut_seul = function(X) masque(X, !haut))
+yv <- d$y[d$split == "val"]; yt <- d$y[d$split == "test"]
+fit_svm_fixed <- function(Xa, ya, Xb) {      # SVM with the hyperparameters selected at 64 px
+  k <- svm_hp$k; pc <- p4_pca(Xa, k); s <- apply(pc$train, 2, sd)
+  m <- svm(scale(pc$train, FALSE, s), factor(ya, 0:1), kernel = "radial", cost = svm_hp$C, gamma = svm_hp$gamma_relatif / k, scale = FALSE)
+  lapply(Xb, function(X) { dv <- attr(predict(m, scale(pc$proj(X), FALSE, s), decision.values = TRUE), "decision.values")
+                           if (colnames(dv) == "0/1") -dv[, 1] else dv[, 1] })
+}
+cat("share of the image in the central region:", round(mean(centre), 3), "\n")
+```
+
+```{r mask-retrain, eval = RERUN || !file.exists(file.path(ROOT, "reports/metrics/p4_invest_masque_reapprentissage.csv")) || length(unique(read.csv(file.path(ROOT, "reports/metrics/p4_invest_masque_reapprentissage.csv"))$variante)) < 5}
+# (A) results are appended variant by variant, so an interrupted run can resume.
+fit_cnn_seed <- function(Xa, ya, Xb, seed) {
+  ho <- p4_holdout(ya); fi <- setdiff(seq_along(ya), ho)
+  m <- p4_nn_train(Xa[fi, ], ya[fi], cnn = TRUE, epochs = 30, dropout = cnn_hp$dropout, wd = cnn_hp$wd, shift = cnn_hp$shift,
+                   X_hold = Xa[ho, ], y_hold = ya[ho], keep_best = TRUE, seed = seed)
+  lapply(Xb, function(X) p4_nn_predict(m$net, X, TRUE))
+}
+OUT_A <- "reports/metrics/p4_invest_masque_reapprentissage.csv"
+deja <- if (file.exists(OUT_A)) unique(read.csv(OUT_A)$variante) else character(0)
+for (v in setdiff(names(variantes), deja)) {
+  X <- variantes[[v]](d$X); Xa <- X[tr, ]; ya <- d$y[tr]; Xb <- list(X[d$split == "val", ], X[d$split == "test", ])
+  runs <- c(list(list(modele = "svm_rbf", tirage = 1, p = fit_svm_fixed(Xa, ya, Xb))),
+            lapply(1:3, function(s) list(modele = "cnn", tirage = s, p = fit_cnn_seed(Xa, ya, Xb, seed = 18 + s))))
+  out <- do.call(rbind, lapply(runs, function(u) data.frame(variante = v, modele = u$modele, tirage = u$tirage,
+                                                            auc_val = p4_auc(yv, u$p[[1]]), auc_test = p4_auc(yt, u$p[[2]]))))
+  print(out, digits = 4)
+  write.table(out, OUT_A, sep = ",", append = file.exists(OUT_A), col.names = !file.exists(OUT_A), row.names = FALSE)
+}
+```
+
+```{r mask-test, eval = todo("reports/metrics/p4_invest_masque_test.csv", "reports/metrics/p4_invest_saillance.csv", "reports/preds/p4_saillance.rds")}
+# (B) main CNN, masking at test time only
+net <- torch_load("reports/preds/p4_cnn.pt")$to(device = P4_DEVICE)
+resB <- do.call(rbind, lapply(names(variantes), function(v) {
+  X <- variantes[[v]](d$X)
+  data.frame(variante = v, auc_val = p4_auc(yv, p4_nn_predict(net, X[d$split == "val", ], TRUE)),
+             auc_test = p4_auc(yt, p4_nn_predict(net, X[d$split == "test", ], TRUE)))
+}))
+write.csv(resB, "reports/metrics/p4_invest_masque_test.csv", row.names = FALSE)
+# (C) saliency: absolute gradient of the logit with respect to the pixels, averaged per class (test set)
+Xt <- d$X[d$split == "test", ]; net$eval()
+grads <- do.call(rbind, lapply(split(seq_len(nrow(Xt)), ceiling(seq_len(nrow(Xt)) / 128)), function(i) {
+  x <- p4_tensor(Xt[i, , drop = FALSE], TRUE)$to(device = P4_DEVICE)$requires_grad_(TRUE)
+  net(x)$sum()$backward()
+  as.matrix(x$grad$abs()$view(c(length(i), -1))$cpu())
+}))
+sal <- rbind(normal = colMeans(grads[yt == 0, ]), pneumonie = colMeans(grads[yt == 1, ]))
+saveRDS(sal, "reports/preds/p4_saillance.rds")
+part <- data.frame(classe = rownames(sal), part_saillance_centre = rowSums(sal[, centre]) / rowSums(sal), part_surface_centre = mean(centre))
+write.csv(part, "reports/metrics/p4_invest_saillance.csv", row.names = FALSE)
+```
+
+```{r mask-res}
+ra <- rd("p4_invest_masque_reapprentissage.csv")
+ag <- aggregate(cbind(auc_val, auc_test) ~ variante + modele, ra, mean)
+ag <- ag[order(ag$modele, match(ag$variante, names(variantes))), ]
+tab(setNames(ag, c("visible region", "model", "val AUC", "test AUC")), caption = "(A) Retraining on masked images (CNN: mean of three initialisations).")
+tab(setNames(rd("p4_invest_masque_test.csv"), c("visible region", "val AUC", "test AUC")), caption = "(B) Main CNN, masking at test time only (no retraining).")
+tab(setNames(rd("p4_invest_saillance.csv"), c("class", "share of saliency in the centre", "share of the image in the centre")), caption = "(C) Share of the CNN saliency in the central region.")
+```
+
+```{r mask-fig, fig.width = 10, fig.height = 3.6}
+sal <- readRDS("reports/preds/p4_saillance.rds")
+par(mfrow = c(1, 3), mar = c(0.3, 0.3, 1.6, 0.3))
+p4_show(mu, main = "mean image and central region"); rect(b / r, b / r, 1 - b / r, 1 - b / r, border = "gold", lwd = 2)
+p4_heat(sal["normal", ], hcl.colors(100, "inferno"), "CNN saliency, normal", sym = FALSE)
+p4_heat(sal["pneumonie", ], hcl.colors(100, "inferno"), "CNN saliency, pneumonia", sym = FALSE)
+```
+
+**Findings.**
+
+1. **The centre is not needed.** With the centre hidden, the retrained CNN keeps about 0.99 validation AUC
+   and 0.945 on the test set, as much as with the centre alone. *Interpretation:* the model is retrained, so
+   this shows where useful information lies, not what the original model uses. The periphery still contains
+   the outer edges and bases of the lungs.
+2. **Outside the chest, the signal is still strong.** With the four corners only, the CNN reaches about 0.97
+   validation AUC and 0.88 test AUC; with the neck-and-shoulder strip only, about 0.98 and 0.92.
+   *Interpretation:* a large part of the performance does not come from the lungs. It may reflect the child's
+   age and build, their position or the imaging conditions, which go along with the disease in this dataset.
+3. **The main CNN relies on the edges.** The central region covers 35 % of the image but receives only 34 to
+   38 % of the saliency, which sits on the sides and the top. Masked at test time, the main CNN keeps 0.89
+   test AUC with the periphery only but drops to 0.75 with the centre only.
+4. **The shortcut transfers badly.** The "corners only" models lose about 0.09 AUC from validation to test,
+   against 0.03 for the full image, which partly explains the drop seen in the model comparison.
+
+# Investigation 2: can more images or a higher resolution fix the problem?
+
+**Question.** If the shortcut came from a lack of data or detail, adding images or pixels should shrink the
+gap between validation and test. We test this on three families of models: a kernel method (PCA + SVM),
+trees (random forest) and a neural network (CNN).
+
+**Design.** Resolution {28, 64, 128 px} x training fraction {10, 25, 50, 100 %} x 3 stratified subsamples,
+which makes 36 conditions and 108 trainings. The hyperparameters are those selected at 64 px, so that only
+the data change (`mtry` and the CNN translation are scaled with the resolution). Results are appended row by
+row, so the step can resume after an interruption.
+
+```{r resolution, eval = RERUN || !file.exists(file.path(ROOT, "reports/metrics/p4_invest_resolution.csv")) || nrow(read.csv(file.path(ROOT, "reports/metrics/p4_invest_resolution.csv"))) < 108}
+OUT <- "reports/metrics/p4_invest_resolution.csv"
+rf_hp <- hp("random_forest")
+done <- if (file.exists(OUT)) read.csv(OUT) else NULL
+is_done <- function(m, r, f, s) !is.null(done) && any(done$modele == m & done$res == r & done$frac == f & done$tirage == s)
+sub_train <- function(y, frac, seed) {             # stratified subsample of the training set
+  set.seed(1000 + seed); unlist(lapply(split(seq_along(y), y), function(i) sample(i, round(frac * length(i)))))
+}
+fit_rf_fixed <- function(Xa, ya, Xb) {
+  # mtry selected at 64 px, expressed as a fraction of sqrt(p) so that it stays comparable when p changes
+  mt <- max(1, round(rf_hp$mtry / 64 * sqrt(ncol(Xa))))
+  nm <- function(X) { colnames(X) <- paste0("px", seq_len(ncol(X))); X }
+  Xa <- nm(Xa); Xb <- lapply(Xb, nm)
+  m <- ranger(x = Xa, y = factor(ya, 0:1), num.trees = 300, mtry = mt, min.node.size = rf_hp$min_node,
+              probability = TRUE, seed = P4_SEED, num.threads = 8)
+  lapply(Xb, function(X) predict(m, X)$predictions[, "1"])
+}
+fit_cnn_fixed <- function(Xa, ya, Xb) {        # early stopping on 20 % of the subsample, translation scaled with resolution
+  ho <- p4_holdout(ya); fi <- setdiff(seq_along(ya), ho)
+  r <- p4_nn_train(Xa[fi, ], ya[fi], cnn = TRUE, epochs = 30, dropout = cnn_hp$dropout, wd = cnn_hp$wd,
+                   shift = round(cnn_hp$shift * sqrt(ncol(Xa)) / 64), X_hold = Xa[ho, ], y_hold = ya[ho], keep_best = TRUE)
+  out <- lapply(Xb, function(X) p4_nn_predict(r$net, X, TRUE))
+  rm(r); gc()                                  # releases GPU memory between trainings
+  out
+}
+fits <- list(svm_rbf = fit_svm_fixed, random_forest = fit_rf_fixed, cnn = fit_cnn_fixed)
+for (res in P4_RES) {
+  dr <- load_p4(res); itr <- which(dr$split == "train")
+  Xv <- dr$X[dr$split == "val", ]; Xt <- dr$X[dr$split == "test", ]
+  yv2 <- dr$y[dr$split == "val"]; yt2 <- dr$y[dr$split == "test"]
+  for (f in c(0.1, 0.25, 0.5, 1)) for (s in 1:3) {
+    i <- itr[sub_train(dr$y[itr], f, s)]
+    for (m in names(fits)) {
+      if (is_done(m, res, f, s)) next
+      t0 <- Sys.time(); p <- fits[[m]](dr$X[i, ], dr$y[i], list(Xv, Xt))
+      row <- data.frame(modele = m, res = res, frac = f, tirage = s, n_train = length(i),
+                        auc_val = p4_auc(yv2, p[[1]]), auc_test = p4_auc(yt2, p[[2]]),
+                        secondes = as.numeric(difftime(Sys.time(), t0, units = "secs")))
+      write.table(row, OUT, sep = ",", append = file.exists(OUT), col.names = !file.exists(OUT), row.names = FALSE)
+    }
+  }
+  rm(dr); gc()
+}
+```
+
+```{r resolution-res}
+rr <- rd("p4_invest_resolution.csv")
+ag <- aggregate(cbind(auc_val, auc_test, secondes) ~ modele + res + frac, rr, mean)
+ag$sd_test <- aggregate(auc_test ~ modele + res + frac, rr, sd)$auc_test
+ag$gap <- ag$auc_val - ag$auc_test
+tab(ag[order(ag$modele, ag$res, ag$frac), c("modele", "res", "frac", "auc_val", "auc_test", "sd_test", "gap", "secondes")],
+    col.names = c("model", "resolution", "fraction", "val AUC", "test AUC", "sd test AUC", "val - test gap", "seconds"),
+    caption = "Mean over 3 stratified subsamples (108 trainings in total).")
+```
+
+```{r resolution-fig, fig.width = 9, fig.height = 3.4}
+LAB <- c(svm_rbf = "PCA + RBF SVM", random_forest = "Random forest", cnn = "CNN")
+COL <- c("PCA + RBF SVM" = "#e66101", "Random forest" = "#1b9e77", "CNN" = "#d7191c")
+ag2 <- aggregate(auc_test ~ modele + res + frac + n_train, rr, mean)
+ag2$lo <- aggregate(auc_test ~ modele + res + frac + n_train, rr, min)$auc_test
+ag2$hi <- aggregate(auc_test ~ modele + res + frac + n_train, rr, max)$auc_test
+ag2$res <- factor(paste(ag2$res, "px"), paste(P4_RES, "px")); ag2$lab <- LAB[ag2$modele]
+ggplot(ag2, aes(n_train, auc_test, colour = lab)) + geom_ribbon(aes(ymin = lo, ymax = hi, fill = lab), alpha = 0.15, colour = NA) +
+  geom_line() + geom_point(size = 1.4) + facet_wrap(~res) + scale_x_log10(breaks = c(470, 1177, 2354, 4708)) +
+  scale_colour_manual(values = COL, name = NULL) + scale_fill_manual(values = COL, guide = "none") +
+  labs(x = "training images (log scale)", y = "test AUC") + theme_minimal(base_size = 11) + theme(legend.position = "bottom")
+```
+
+**Findings.**
+
+1. **The gap between validation and test does not shrink.** With the full training set it stays between
+   0.035 and 0.045 AUC whatever the model and the resolution, and it is wider with few images.
+   *Interpretation:* the gap comes from the difference between the two extractions, not from a lack of data.
+2. **More images help, but little.** From 470 to 4,708 training images, the test AUC at 28 px gains 0.02 to
+   0.03; with 470 images every model is already above 0.91. *Interpretation:* the signal is easy to learn.
+3. **Resolution does not help any model.** The SVM and the forest barely move, and the CNN goes down from 28 to
+   128 px; the CNN at 28 px is the best configuration. *Interpretation:* the useful signal is coarse. The 128 px
+   CNN is probably under-tuned, since its hyperparameters were fixed at 64 px.
+
+**Reproducibility note.** 19 of the 108 trainings, all at 128 px, ran on a CUDA GPU (Google Colab) instead of
+the Apple GPU (MPS), because the 128 px CNN saturated the memory of the Mac. Rerun on both machines, the same
+CNN (128 px, 25 %, subsample 3) gives 0.913 and 0.941 test AUC, a spread similar to the one between
+subsamples.
+
+# Figures of the PDF report
+
+The figures of the report are produced here from the saved results (no retraining).
+
+```{r report-figures, eval = todo(paste0("reports/figures/report_en/", c("fig1_data.png", "fig2_comparison.png", "fig3_resolution.png", "fig4a_maps.png", "fig4b_masking.png")))}
+OUTF <- "reports/figures/report_en"
+th <- theme_minimal(base_size = 10) + theme(panel.grid.minor = element_blank(), legend.position = "bottom",
+                                            plot.title = element_text(face = "bold", size = 10))
+LABS <- c(majoritaire = "Majority class", intensite_contraste = "Intensity + contrast", ridge = "Ridge logistic",
+          lasso = "Lasso logistic", lda = "PCA + LDA", qda = "PCA + QDA", svm_rbf = "PCA + RBF SVM",
+          random_forest = "Random forest", mlp = "MLP", cnn = "CNN")
+COLS <- c(svm_rbf = "#e66101", random_forest = "#1b9e77", cnn = "#d7191c")
+# Figure 1: examples (128 px) and difference of the class means (64 px)
+h <- load_p4(128); tr <- d$split == "train"
+set.seed(7); ex <- c(sample(which(h$y == 0 & h$split == "train"), 2), sample(which(h$y == 1 & h$split == "train"), 2))
+png(file.path(OUTF, "fig1_data.png"), width = 2100, height = 400, res = 200)
+par(mfrow = c(1, 6), mar = c(0.2, 0.2, 1.4, 0.2), cex.main = 0.85)
+for (i in ex) p4_show(h$X[i, ], main = c("normal", "pneumonia")[h$y[i] + 1])
+p4_show(colMeans(d$X[tr & d$y == 1, ]), main = "mean pneumonia")
+p4_heat(colMeans(d$X[tr & d$y == 1, ]) - colMeans(d$X[tr & d$y == 0, ]), hcl.colors(101, "Blue-Red 3"), "pneumonia - normal")
+dev.off(); rm(h)
+# Figure 2: (a) validation and test AUC with DeLong CI; (b) CNN scores, validation vs test
+cm <- wide[wide$modele != "majoritaire", ]; cm$lab <- factor(LABS[cm$modele], rev(LABS[cm$modele]))
+long <- rbind(data.frame(lab = cm$lab, jeu = "validation", auc = cm$auc_val, lo = NA, hi = NA),
+              data.frame(lab = cm$lab, jeu = "test", auc = cm$auc_test, lo = cm$auc_bas, hi = cm$auc_haut))
+pa <- ggplot(long, aes(auc, lab, colour = jeu)) + geom_errorbar(aes(xmin = lo, xmax = hi), width = 0, orientation = "y", na.rm = TRUE) +
+  geom_point(size = 2) + scale_colour_manual(values = c(validation = "grey55", test = "black"), name = NULL) +
+  labs(x = "AUC", y = NULL, title = "(a) Validation vs official test") + th
+thr <- cm$seuil[cm$modele == "cnn"]
+sc <- rbind(data.frame(jeu = "validation", classe = pr$cnn$val$y, p = pr$cnn$val$p), data.frame(jeu = "test", classe = pr$cnn$test$y, p = pr$cnn$test$p))
+sc$classe <- factor(c("normal", "pneumonia")[sc$classe + 1]); sc$jeu <- factor(sc$jeu, c("validation", "test"))
+pb <- ggplot(sc, aes(pmin(pmax(p, 1e-4), 1 - 1e-4), fill = classe)) +
+  geom_histogram(bins = 30, position = "identity", alpha = 0.6) + facet_wrap(~jeu, ncol = 1, scales = "free_y") +
+  geom_vline(xintercept = thr, linetype = 2) + scale_x_continuous(trans = "logit", breaks = c(0.001, 0.01, 0.1, 0.5, 0.9, 0.99)) +
+  scale_fill_manual(values = c(normal = "steelblue", pneumonia = "firebrick"), name = NULL) +
+  labs(x = "predicted probability (logit scale)", y = "images", title = "(b) CNN scores and threshold\nchosen on validation") + th
+ggsave(file.path(OUTF, "fig2_comparison.png"), pa + pb + plot_layout(widths = c(1, 1.15)), width = 7.4, height = 3.3, dpi = 220)
+# Figure 3 of the report: maps and masking (investigation 1)
+png(file.path(OUTF, "fig4a_maps.png"), width = 1800, height = 480, res = 200)
+par(mfrow = c(1, 4), mar = c(0.2, 0.2, 1.4, 0.2), cex.main = 0.8)
+p4_show(mu, main = "masked regions")
+rect(0.2, 0.2, 0.8, 0.8, border = "gold", lwd = 2)
+for (x0 in c(0, 0.85)) for (y0 in c(0, 0.85)) rect(x0, y0, x0 + 0.15, y0 + 0.15, border = "cyan", lwd = 2)
+rect(0.01, 0.88, 0.99, 0.99, border = "magenta", lwd = 2, lty = 2)
+p4_heat(readRDS("reports/preds/p4_ridge_coefs.rds"), hcl.colors(101, "Blue-Red 3"), "ridge coefficients")
+p4_heat(readRDS("reports/preds/p4_rf_importance.rds"), hcl.colors(100, "YlOrRd", rev = TRUE), "forest importance", sym = FALSE)
+p4_heat(colMeans(sal), hcl.colors(100, "inferno"), "CNN saliency (test)", sym = FALSE)
+dev.off()
+am <- aggregate(cbind(auc_val, auc_test) ~ variante + modele, ra, mean)
+am <- rbind(data.frame(am[, 1:2], jeu = "validation", auc = am$auc_val), data.frame(am[, 1:2], jeu = "test", auc = am$auc_test))
+VAR <- c(complete = "full\nimage", centre_seul = "centre\nonly", peripherie_seule = "periphery\nonly",
+         coins_seuls = "4 corners\nonly", haut_seul = "top strip\nonly")
+am$variante <- factor(VAR[am$variante], VAR); am$jeu <- factor(am$jeu, c("validation", "test")); am$lab <- LABS[am$modele]
+p4f <- ggplot(am, aes(variante, auc, fill = jeu)) + geom_col(position = position_dodge(0.75), width = 0.7) +
+  geom_text(aes(label = sprintf("%.3f", auc)), position = position_dodge(0.75), vjust = -0.3, size = 2.6) +
+  facet_wrap(~lab) + coord_cartesian(ylim = c(0.5, 1.02)) + scale_fill_manual(values = c(validation = "grey70", test = "grey25"), name = NULL) +
+  labs(x = "region visible at training and test time", y = "AUC", title = "Retraining on masked images") + th
+ggsave(file.path(OUTF, "fig4b_masking.png"), p4f, width = 7.4, height = 2.6, dpi = 220)
+# Figure 4 of the report: resolution and training size (investigation 2)
+p3 <- ggplot(ag2, aes(n_train, auc_test, colour = lab)) + geom_ribbon(aes(ymin = lo, ymax = hi, fill = lab), alpha = 0.15, colour = NA) +
+  geom_line() + geom_point(size = 1.4) + facet_wrap(~res) + scale_x_log10(breaks = c(470, 1177, 2354, 4708)) +
+  scale_colour_manual(values = COL, name = NULL) + scale_fill_manual(values = COL, guide = "none") +
+  labs(x = "training images (log scale)", y = "test AUC", title = "Test AUC: mean and range over 3 subsamples") + th
+ggsave(file.path(OUTF, "fig3_resolution.png"), p3, width = 7.4, height = 2.9, dpi = 220)
+```
+
+# Session
+
+```{r session}
+sessionInfo()
+```
