@@ -62,6 +62,19 @@ mq <- m("masking_retrain.csv")
 amq <- aggregate(cbind(auc_val, auc_test) ~ region + model, mq, mean)
 q <- function(v, mo, j = "auc_test") amq[amq$region == v & amq$model == mo, j]
 mt <- m("masking_test.csv"); sal <- m("saliency.csv")
+# Thresholds: naive (0.5, or 0 for the SVM decision value) and clinical (highest threshold
+# keeping at least 95 % sensitivity on validation), applied to the stored test scores.
+f2 <- function(d, s) { pos <- d$p >= s; tp <- sum(pos & d$y == 1); fp <- sum(pos & d$y == 0)
+  se <- tp / sum(d$y == 1); sp <- 1 - fp / sum(d$y == 0); pr <- tp / max(tp + fp, 1)
+  c(se = se, sp = sp, f2 = 5 * pr * se / (4 * pr + se)) }
+thr <- do.call(rbind, lapply(c("majority", names(labels)), function(k) {
+  x <- readRDS(file.path("reports/results/preds", paste0(k, ".rds")))
+  naive <- if (k == "svm") 0 else 0.5
+  s <- sort(unique(x$val$p), decreasing = TRUE)
+  clin <- s[which(sapply(s, function(t) mean(x$val$p[x$val$y == 1] >= t)) >= 0.95)[1]]
+  data.frame(model = k, t(f2(x$test, naive)), t(f2(x$test, clin))) }))
+names(thr) <- c("model", "se_n", "sp_n", "f2_n", "se_c", "sp_c", "f2_c")
+th <- function(k, j) thr[thr$model == k, j]
 ```
 
 \vspace{-6pt}
@@ -85,7 +98,7 @@ fig("fig1_data.png")
 Every model goes through the same three steps.
 
 1. **Tuning on the training set only**, by stratified 5-fold cross-validation, written as a loop over the folds as in the labs. Anything learned from the data, such as a PCA, is fitted again inside each fold, so the images of the left-out fold never help to build the model.
-2. **Choosing a threshold on the validation set.** Each model gives a probability; we keep the threshold that maximises sensitivity + specificity (Youden index).
+2. **Choosing a threshold on the validation set.** Each model gives a score. Our main threshold maximises sensitivity + specificity (Youden index). We also look at two others: the naive one (probability 0.5) and a clinical one, the highest threshold that keeps at least 95 % sensitivity on validation, since missing a sick child costs more than a false alarm. For these we also report the $F_2$ score, which weighs sensitivity more than precision.
 3. **Evaluating once on the test set**, without changing anything afterwards.
 
 We judge the models by their AUC. It does not depend on a threshold, and it is not fooled by the imbalance: answering "pneumonia" every time gives `r pc(cl$share_pneumonia[cl$set=="train"], 0)` % accuracy on the training set, but an AUC of 0.5. To compare two models on the same test images we use a paired DeLong test.
@@ -129,6 +142,17 @@ fig("fig2_comparison.png")
 - **The kernel PCA.** With the kernel PCA, the LDA reaches `r nb(r("kpca_lda")$auc_test)` test AUC, against `r nb(r("lda")$auc_test)` with the linear PCA (cross-validated AUC `r nb(hp("kpca_lda")$auc_cv)` against `r nb(hp("lda")$auc_cv)`). The non-linear components separate the classes better, and the gain holds on the test set. The LDA then comes close to the SVM, which uses the same Gaussian kernel (p = `r nb(r("kpca_lda")$p_delong, 2)` against it). The chosen setting (`r hp("kpca_lda")$k` components, the widest kernel) is on the edge of our grid, so a larger grid might do slightly better.
 - **The ridge map can be read** (figure 3a): bright lungs push towards pneumonia, a visible neck and shoulders push towards normal. The lasso gets a similar AUC with only `r m("logit_selection.csv")$nonzero[2]` scattered pixels, and its map says little.
 - **Every model does worse on the test set**, by `r nb(min(drop), 2)` to `r nb(max(drop), 2)` AUC. The errors are mostly healthy children flagged as sick: the CNN puts `r pc(dec$share_above[dec$set=="test" & dec$class=="normal"], 0)` % of the normal test X-rays above its threshold, against `r pc(dec$share_above[dec$set=="val" & dec$class=="normal"], 0)` % on validation (figure 2b). Even with the best possible threshold (oracle column), the balanced accuracy stays below its validation value for every model except the intensity baseline. The normal test X-rays simply look different, which made us wonder what the models had learned.
+- **Clinical threshold and $F_2$** (table 2). With the threshold set for 95 % sensitivity on validation, test sensitivity stays between `r nb(min(thr$se_c[-1]), 2)` and `r nb(max(thr$se_c[-1]), 2)`, so the target roughly holds. For most models this threshold is above 0.5: on these data a probability of 0.5 flags even more healthy children than needed, and the clinical threshold wins back some specificity (`r nb(min(thr$sp_c[-1]), 2)` to `r nb(max(thr$sp_c[-1]), 2)`). The $F_2$ score barely moves between the two thresholds, and it hardly separates the models: answering "pneumonia" every time already gives `r nb(th("majority", "f2_n"))`, against `r nb(max(thr$f2_n))` for the best model. With 62.5 % of sick children in the test set and a score that favours sensitivity, $F_2$ says little on its own, so we keep the AUC as our main criterion.
+
+```{r tab2}
+x <- thr[match(c("majority", k), thr$model), ]
+t2 <- data.frame(Model = c("Always pneumonia", lab), Sens. = nb(x$se_n, 2), Spec. = nb(x$sp_n, 2), F2 = nb(x$f2_n, 3),
+                 `Sens. ` = nb(x$se_c, 2), `Spec. ` = nb(x$sp_c, 2), `F2 ` = nb(x$f2_c, 3), check.names = FALSE)
+knitr::kable(t2, format = "latex", booktabs = TRUE, align = "lcccccc", linesep = "",
+             caption = "Test set with the naive threshold (0.5) and with the clinical threshold (at least 95 % sensitivity on validation).") |>
+  sub(pattern = "\\toprule", replacement = "\\toprule\n & \\multicolumn{3}{c}{Naive threshold} & \\multicolumn{3}{c}{Clinical threshold}\\\\\n\\cmidrule(lr){2-4}\\cmidrule(lr){5-7}", fixed = TRUE) |>
+  gsub(pattern = "\\\\begin\\{table\\}", replacement = "\\\\begin{table}[H]\\\\small")
+```
 
 # Investigation: what do the models look at?
 
