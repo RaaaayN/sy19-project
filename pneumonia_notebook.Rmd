@@ -1,6 +1,6 @@
 ---
 title: "Detecting pneumonia on paediatric chest X-rays"
-subtitle: "SY19 project, Fall 2026: full R code (PneumoniaMNIST)"
+subtitle: "SY19 project, Fall 2026: R code (PneumoniaMNIST)"
 output:
   html_document:
     toc: true
@@ -9,347 +9,269 @@ output:
     number_sections: true
     self_contained: true
     code_folding: show
-params:
-  rerun: false
 ---
 
 ```{r setup, include = FALSE}
-# Render from the folder of this file:
-#   Rscript -e 'rmarkdown::render("pneumonia_notebook.Rmd")'
-#   Rscript -e 'rmarkdown::render("pneumonia_notebook.Rmd", params = list(rerun = TRUE))'   # recompute everything
-# Inside the project repository the notebook sits in reports/ and works from the repository root.
-root <- if (dir.exists("../reports")) normalizePath("..") else normalizePath(".")
-knitr::opts_knit$set(root.dir = root)
+# Rendu depuis la racine du dépôt : Rscript -e 'rmarkdown::render("pneumonia_notebook.Rmd")'
 knitr::opts_chunk$set(message = FALSE, warning = FALSE, fig.align = "center", comment = "")
-rerun <- isTRUE(params$rerun)
-# A long step only runs if one of its result files is missing (or with rerun = TRUE).
-# Otherwise its code is shown and the results saved last time are read back.
-need <- function(...) rerun || !all(file.exists(file.path(root, c(...))))
+
+# Les calculs longs (grilles, forêt, CNN, masquage) ont été faits une fois et sauvés dans reports/results/.
+# Avec refaire <- FALSE, leur code est affiché mais pas exécuté, et on relit les résultats sauvés.
+refaire <- FALSE
 ```
 
-This notebook holds all the code of the project, in the order of the report. It downloads the data, trains
-every model, runs the investigation and draws the figures of the report.
-
-The long steps save their results in `reports/results/`. When these files exist, the step is not run again.
-Render with `params = list(rerun = TRUE)` to recompute everything (a few hours; a GPU helps for the CNN).
-
-We use the packages seen in the lectures and labs: `MASS` (LDA, QDA), `glmnet` (ridge, lasso), `kernlab`
-(SVM), `randomForest`, `nnet` (one-hidden-layer network) and `pROC` (ROC curves, AUC, DeLong test). The
-convolutional network is written with `torch`.
+This notebook contains all the code of the project, in the order of the report. The long steps (grids,
+random forest, CNN, masking) were run once, on a GPU, and their results saved in `reports/results/`. By
+default their code is shown but not run again, and the saved results are read back. Set `refaire <- TRUE`
+in the first chunk to recompute everything (a few hours).
 
 ```{r packages}
-library(MASS)
-library(glmnet)
-library(kernlab)
+library(MASS)          # lda, qda
+library(glmnet)        # ridge, lasso
+library(kernlab)       # ksvm, kpca
 library(randomForest)
 library(nnet)
-library(pROC)
+library(pROC)          # roc, auc, test de DeLong
 library(ggplot2)
 library(patchwork)
 library(knitr)
 
 dir.create("reports/results/preds", recursive = TRUE, showWarnings = FALSE)
 dir.create("reports/figures/report", recursive = TRUE, showWarnings = FALSE)
-results <- function(f) read.csv(file.path("reports/results", f))
-show_table <- function(x, ...) kable(x, digits = 3, row.names = FALSE, ...)
-R.version.string
 ```
 
 # Problem and data
 
-**Problem.** Pneumonia is the leading infectious cause of death in children under five. It is diagnosed on a
-chest X-ray read by a radiologist, and radiologists are scarce where the disease is common. We classify a
-frontal chest X-ray of a child as **normal** or **pneumonia**, and we check what the classifiers actually look
-at.
+We classify a frontal chest X-ray of a child as **normal** or **pneumonia**, then we check what the
+classifiers actually look at.
 
-**Data.** PneumoniaMNIST (MedMNIST; Yang et al., *Scientific Data* 10:41, 2023; licence CC BY 4.0), built from
-Kermany et al. (*Cell* 172(5), 2018): X-rays of children aged 1 to 5 from Guangzhou. MedMNIST crops the images
-to a square and shrinks them to 28, 64 or 128 grey pixels. The split is fixed: the **test** set is the original
-test set of Kermany et al., while the validation set comes from the same pool as the training set.
+PneumoniaMNIST (MedMNIST v2, Yang et al. 2023) comes from Kermany et al. (2018): X-rays of children aged 1 to
+5 from Guangzhou, cropped to a square and shrunk to 28, 64 or 128 grey pixels. The split is fixed: the test
+set is the original test set of Kermany et al., while the validation set comes from the same pool as the
+training set.
 
 ## Loading the data
 
-The files are numpy archives (`.npz`). R has no reader for them, so we read the `.npy` format by hand: a short
-text header, then the pixels as bytes.
+The files are numpy archives (`.npz`, a zip of `.npy` files). R cannot read them directly, so we read the
+`.npy` format by hand: a short text header, then one byte per pixel.
 
-```{r data-functions}
-data_dir <- "data/medmnist"
-data_url <- "https://zenodo.org/records/10519652/files/pneumoniamnist%s.npz?download=1"
-resolutions <- c(28, 64, 128)
-
-read_npy <- function(path) {
-  con <- file(path, "rb")
-  on.exit(close(con))
-  magic <- readBin(con, "raw", 6)
-  version <- readBin(con, "integer", 1, size = 1)
-  readBin(con, "integer", 1, size = 1)
-  header_length <- readBin(con, "integer", 1, size = if (version == 1) 2 else 4, signed = FALSE, endian = "little")
-  header <- rawToChar(readBin(con, "raw", header_length))
-  # MedMNIST files are uint8 in C order; anything else is not handled
-  stopifnot(grepl("'descr': '\\|u1'", header), grepl("'fortran_order': False", header))
-  shape <- sub(".*'shape': \\(([^)]*)\\).*", "\\1", header)
-  dims <- as.integer(strsplit(gsub("[^0-9,]", "", shape), ",")[[1]])
-  list(values = readBin(con, "raw", prod(dims)), dims = dims)
+```{r data}
+lire_npy <- function(fichier) {
+  con <- file(fichier, "rb")
+  readBin(con, "raw", 8)                                     # "\x93NUMPY" + version
+  taille <- readBin(con, "integer", 1, size = 2, endian = "little")
+  entete <- rawToChar(readBin(con, "raw", taille))           # ex. {'descr': '|u1', 'shape': (4708, 64, 64), ...}
+  dims <- as.integer(strsplit(sub(".*\\((.*)\\).*", "\\1", entete), ",")[[1]])
+  x <- as.integer(readBin(con, "raw", prod(dims)))
+  close(con)
+  matrix(x, nrow = dims[1], byrow = TRUE)                    # une image par ligne, pixels ligne par ligne
 }
 
-# Returns X (one image per row, pixels row by row, values in [0, 1]), y (0 = normal, 1 = pneumonia) and split.
-load_pneumonia <- function(res) {
-  cache <- file.path(data_dir, paste0("pneumonia_", res, ".rds"))
-  if (!file.exists(cache)) {
-    suffix <- if (res == 28) "" else paste0("_", res)
-    npz <- file.path(data_dir, paste0("pneumoniamnist", suffix, ".npz"))
-    if (!file.exists(npz)) {
-      dir.create(data_dir, recursive = TRUE, showWarnings = FALSE)
-      options(timeout = 600)
-      download.file(sprintf(data_url, suffix), npz, mode = "wb", quiet = TRUE)
-    }
-    tmp <- tempfile()
-    unzip(npz, exdir = tmp)
-    X <- NULL; y <- NULL; split <- NULL
-    for (s in c("train", "val", "test")) {
-      images <- read_npy(file.path(tmp, paste0(s, "_images.npy")))
-      labels <- read_npy(file.path(tmp, paste0(s, "_labels.npy")))
-      n <- images$dims[1]
-      X <- rbind(X, matrix(images$values, nrow = n, byrow = TRUE))
-      y <- c(y, as.integer(labels$values))
-      split <- c(split, rep(s, n))
-    }
-    unlink(tmp, recursive = TRUE)
-    saveRDS(list(X = X, y = y, split = split), cache)   # raw bytes: 1 byte per pixel
+charger <- function(res) {
+  npz <- sprintf("data/medmnist/pneumoniamnist%s.npz", if (res == 28) "" else paste0("_", res))
+  if (!file.exists(npz)) {
+    dir.create("data/medmnist", recursive = TRUE, showWarnings = FALSE)
+    options(timeout = 600)
+    download.file(sprintf("https://zenodo.org/records/10519652/files/pneumoniamnist%s.npz?download=1",
+                          if (res == 28) "" else paste0("_", res)), npz, mode = "wb")
   }
-  d <- readRDS(cache)
-  X <- matrix(as.integer(d$X) / 255, nrow = nrow(d$X))
+  dossier <- tempfile()
+  unzip(npz, exdir = dossier)
+  X <- NULL; y <- NULL; ens <- NULL
+  for (s in c("train", "val", "test")) {
+    Xs <- lire_npy(file.path(dossier, paste0(s, "_images.npy")))
+    X <- rbind(X, Xs / 255)
+    y <- c(y, lire_npy(file.path(dossier, paste0(s, "_labels.npy"))))
+    ens <- c(ens, rep(s, nrow(Xs)))
+  }
   colnames(X) <- paste0("px", 1:ncol(X))
-  list(X = X, y = d$y, split = factor(d$split, c("train", "val", "test")))
+  list(X = X, y = y, split = ens)
 }
 
-# Drawing an image: image() wants the matrix transposed and flipped.
-as_image <- function(pixels) {
-  r <- sqrt(length(pixels))
-  matrix(pixels, r, r, byrow = TRUE)
-}
-show_image <- function(pixels, ...) {
-  m <- as_image(pixels)
-  image(t(m)[, nrow(m):1], col = gray.colors(256, 0, 1), axes = FALSE, asp = 1, useRaster = TRUE, ...)
-}
-show_map <- function(values, colours, main, symmetric = TRUE) {
-  m <- as_image(values)
-  zlim <- if (symmetric) c(-1, 1) * max(abs(m)) else range(m)
-  image(t(m)[, nrow(m):1], col = colours, zlim = zlim, axes = FALSE, asp = 1, main = main, useRaster = TRUE)
-}
+d <- charger(64)
+table(d$split, d$y)
+
+Xtr <- d$X[d$split == "train", ]; ytr <- d$y[d$split == "train"]
+Xval <- d$X[d$split == "val", ];  yval <- d$y[d$split == "val"]
+Xte <- d$X[d$split == "test", ];  yte <- d$y[d$split == "test"]
+dim(Xtr)
 ```
 
-Checks: official sizes, binary labels, and the same images in the same pixel order at every resolution (a 64 px
-image shrunk to 28 px should look like the 28 px image).
+To draw an image, `image()` wants the matrix turned the other way (as in TD9):
 
-```{r data-checks}
-for (r in resolutions) {
-  d <- load_pneumonia(r)
-  stopifnot(as.vector(table(d$split)) == c(4708, 524, 624), ncol(d$X) == r * r, all(d$y %in% 0:1))
-  cat(r, "px:", nrow(d$X), "images of", ncol(d$X), "pixels\n")
+```{r image-function}
+affiche <- function(pixels, couleurs = gray(0:255 / 255), ...) {
+  r <- sqrt(length(pixels))
+  img <- matrix(pixels, r, r)                  # pixels ligne par ligne -> transposée de l'image
+  image(img[, r:1], col = couleurs, axes = FALSE, asp = 1, useRaster = TRUE, ...)
 }
-d28 <- load_pneumonia(28)
-d64 <- load_pneumonia(64)
-stopifnot(identical(d28$y, d64$y))
-keep <- round(seq(1, 64, length.out = 28))
-shrink <- function(pixels) as_image(pixels)[keep, keep]
-same <- sapply(c(1, 2000, 5000), function(i) cor(as.vector(shrink(d64$X[i, ])), as.vector(as_image(d28$X[i, ]))))
-transposed <- cor(as.vector(t(shrink(d64$X[1, ]))), as.vector(as_image(d28$X[1, ])))
-same
-transposed   # a wrong pixel order would correlate less
-stopifnot(all(same > 0.9), transposed < same[1])
-rm(d28, d64)
 ```
 
 # Protocol
 
-* **Resolution: 64 px**, so 4,096 variables. The 28 and 128 px versions are only loaded for the checks and the figures.
-* **Hyperparameters are chosen on the training set only**, by stratified 5-fold cross-validation (the PCA is
-  fitted again inside each fold), by the out-of-bag error for the random forest, and on a 20 % hold-out of the
-  training set for the CNN (number of epochs by early stopping).
-* **Decision threshold**: the one that maximises sensitivity + specificity (Youden) on the **validation set**.
-  Accuracy would be misleading: answering "pneumonia" every time already gives 74 %.
-* **Test set**: used once at the end, never to choose anything. We report the AUC with its 95 % DeLong
-  interval, the sensitivity, the specificity and the balanced accuracy, and compare models with a paired DeLong
-  test.
+* We work at **64 px**, so 4,096 variables.
+* Hyperparameters are chosen on the **training set only**: stratified 5-fold cross-validation (the PCA is fitted
+  again inside each fold), out-of-bag error for the random forest, and a 20 % hold-out of the training set for
+  the CNN.
+* The decision threshold is chosen on the **validation set** (Youden: maximum of sensitivity + specificity).
+* The **test set** is used once at the end. We report the AUC with its 95 % DeLong interval, the sensitivity,
+  the specificity and the balanced accuracy.
 
 ```{r protocol}
 seed <- 19
-d <- load_pneumonia(64)
-Xtr <- d$X[d$split == "train", ];  ytr <- d$y[d$split == "train"]
-Xval <- d$X[d$split == "val", ];   yval <- d$y[d$split == "val"]
-Xte <- d$X[d$split == "test", ];   yte <- d$y[d$split == "test"]
+K <- 5
 
-get_auc <- function(y, p) as.numeric(auc(y, p, levels = c(0, 1), direction = "<", quiet = TRUE))
+# plis stratifiés : la même proportion de pneumonies dans chaque pli
+set.seed(seed)
+fold <- numeric(length(ytr))
+for (cl in 0:1) fold[ytr == cl] <- sample(rep(1:K, length.out = sum(ytr == cl)))
+table(fold, ytr)
 
-youden_threshold <- function(y, p) {
-  r <- roc(y, p, levels = c(0, 1), direction = "<", quiet = TRUE)
-  coords(r, "best", best.method = "youden", ret = "threshold", transpose = FALSE)[1, 1]
-}
-
-evaluate <- function(y, p, threshold) {
-  r <- roc(y, p, levels = c(0, 1), direction = "<", quiet = TRUE)
-  ci <- ci.auc(r, method = "delong")
-  pred <- as.integer(p >= threshold)
-  tp <- sum(pred == 1 & y == 1); fp <- sum(pred == 1 & y == 0)
-  fn <- sum(pred == 0 & y == 1); tn <- sum(pred == 0 & y == 0)
-  sens <- tp / (tp + fn)
-  spec <- tn / (tn + fp)
-  data.frame(auc = ci[2], auc_low = ci[1], auc_high = ci[3], sensitivity = sens, specificity = spec,
-             bal_acc = (sens + spec) / 2, accuracy = (tp + tn) / length(y), threshold = threshold,
-             tp = tp, fp = fp, fn = fn, tn = tn)
-}
-
-# Stratified folds: the same share of pneumonia in each fold
-make_folds <- function(y, K = 5) {
-  set.seed(seed)
-  fold <- numeric(length(y))
-  for (cl in 0:1) fold[y == cl] <- sample(rep(1:K, length.out = sum(y == cl)))
-  fold
-}
-folds <- make_folds(ytr)
-
-# Saves the predicted scores and the metrics of a model (threshold chosen on validation)
-save_model <- function(name, p_val, p_test, settings = list()) {
+# sauve les scores d'un modèle et ses résultats en validation et en test (seuil de Youden choisi en validation)
+sauver <- function(nom, p_val, p_test, reglages = list()) {
   saveRDS(list(val = data.frame(y = yval, p = p_val), test = data.frame(y = yte, p = p_test)),
-          paste0("reports/results/preds/", name, ".rds"))
-  thr <- youden_threshold(yval, p_val)
-  res <- rbind(cbind(model = name, set = "val", evaluate(yval, p_val, thr)),
-               cbind(model = name, set = "test", evaluate(yte, p_test, thr)))
-  for (s in names(settings)) res[[s]] <- settings[[s]]
-  write.csv(res, paste0("reports/results/model_", name, ".csv"), row.names = FALSE)
-  print(res[, c("model", "set", "auc", "sensitivity", "specificity", "bal_acc")], digits = 3)
+          paste0("reports/results/preds/", nom, ".rds"))
+  roc_val <- roc(yval, p_val, levels = c(0, 1), direction = "<", quiet = TRUE)
+  seuil <- coords(roc_val, "best", best.method = "youden", ret = "threshold", transpose = FALSE)[1, 1]
+  res <- NULL
+  for (s in c("val", "test")) {
+    y <- if (s == "val") yval else yte
+    p <- if (s == "val") p_val else p_test
+    ci <- ci.auc(roc(y, p, levels = c(0, 1), direction = "<", quiet = TRUE), method = "delong")
+    pred <- as.integer(p >= seuil)
+    tp <- sum(pred == 1 & y == 1); fp <- sum(pred == 1 & y == 0)
+    fn <- sum(pred == 0 & y == 1); tn <- sum(pred == 0 & y == 0)
+    res <- rbind(res, data.frame(model = nom, set = s, auc = ci[2], auc_low = ci[1], auc_high = ci[3],
+                                 sensitivity = tp / (tp + fn), specificity = tn / (tn + fp),
+                                 bal_acc = (tp / (tp + fn) + tn / (tn + fp)) / 2, accuracy = (tp + tn) / length(y),
+                                 threshold = seuil, tp = tp, fp = fp, fn = fn, tn = tn))
+  }
+  for (r in names(reglages)) res[[r]] <- reglages[[r]]
+  write.csv(res, paste0("reports/results/model_", nom, ".csv"), row.names = FALSE)
+  res[, c("model", "set", "auc", "sensitivity", "specificity", "bal_acc")]
 }
-settings_of <- function(name) results(paste0("model_", name, ".csv"))[1, ]
 ```
 
 # Exploration
 
 ```{r explore}
-classes <- data.frame(set = c("train", "val", "test"))
-classes$n <- as.vector(table(d$split))
-classes$normal <- as.vector(table(d$split[d$y == 0]))
-classes$pneumonia <- as.vector(table(d$split[d$y == 1]))
+classes <- data.frame(set = c("train", "val", "test"),
+                      n = c(length(ytr), length(yval), length(yte)),
+                      normal = c(sum(ytr == 0), sum(yval == 0), sum(yte == 0)),
+                      pneumonia = c(sum(ytr == 1), sum(yval == 1), sum(yte == 1)))
 classes$share_pneumonia <- classes$pneumonia / classes$n
-write.csv(classes, "reports/results/classes.csv", row.names = FALSE)
-show_table(classes, caption = "Images per set. The test set is less imbalanced (62.5 % pneumonia against 74.2 %).")
+classes
+if (refaire) write.csv(classes, "reports/results/classes.csv", row.names = FALSE)
 
-stats <- data.frame(class = ifelse(ytr == 1, "pneumonia", "normal"),
-                    intensity = rowMeans(Xtr), contrast = apply(Xtr, 1, sd))
-show_table(aggregate(cbind(intensity, contrast) ~ class, stats, mean),
-           caption = "Mean intensity and contrast per class (training set).")
+# intensité moyenne et contraste par classe
+aggregate(cbind(intensity = rowMeans(Xtr), contrast = apply(Xtr, 1, sd)), list(class = ytr), mean)
 
 pca <- prcomp(Xtr, rank. = 200)
 explained <- cumsum(pca$sdev^2) / sum(pca$sdev^2)
-write.csv(data.frame(k = 1:200, cum_var = explained[1:200]), "reports/results/pca_variance.csv", row.names = FALSE)
 explained[c(10, 50, 100, 200)]
+if (refaire) write.csv(data.frame(k = 1:200, cum_var = explained[1:200]), "reports/results/pca_variance.csv", row.names = FALSE)
 ```
 
 ```{r explore-images, fig.width = 10, fig.height = 5.5}
-big <- load_pneumonia(128)
+big <- charger(128)
 set.seed(seed)
-examples <- c(sample(which(big$y == 0 & big$split == "train"), 4), sample(which(big$y == 1 & big$split == "train"), 4))
+ex <- c(sample(which(big$y == 0 & big$split == "train"), 4), sample(which(big$y == 1 & big$split == "train"), 4))
 par(mfrow = c(2, 4), mar = c(0.3, 0.3, 1.6, 0.3))
-for (i in examples) show_image(big$X[i, ], main = ifelse(big$y[i] == 1, "pneumonia", "normal"))
+for (i in ex) affiche(big$X[i, ], main = ifelse(big$y[i] == 1, "pneumonia", "normal"))
 rm(big)
 ```
 
 ```{r explore-means, fig.width = 10, fig.height = 3.6}
 mean_normal <- colMeans(Xtr[ytr == 0, ])
 mean_pneumonia <- colMeans(Xtr[ytr == 1, ])
+diff_means <- mean_pneumonia - mean_normal
 par(mfrow = c(1, 3), mar = c(0.3, 0.3, 1.6, 0.3))
-show_image(mean_normal, main = "mean normal")
-show_image(mean_pneumonia, main = "mean pneumonia")
-show_map(mean_pneumonia - mean_normal, hcl.colors(101, "Blue-Red 3"), "pneumonia - normal")
+affiche(mean_normal, main = "mean normal")
+affiche(mean_pneumonia, main = "mean pneumonia")
+affiche(diff_means, hcl.colors(101, "Blue-Red 3"), zlim = c(-1, 1) * max(abs(diff_means)), main = "pneumonia - normal")
 ```
 
 ```{r explore-pca, fig.width = 10, fig.height = 3.8}
 par(mfrow = c(1, 2), mar = c(4, 4, 1, 1))
 plot(explained, type = "l", lwd = 2, ylim = c(0, 1), xlab = "number of components", ylab = "cumulative explained variance")
-abline(v = c(20, 50, 100), lty = 3, col = "grey50")
-plot(pca$x[, 1:2], col = adjustcolor(ifelse(ytr == 1, "firebrick", "steelblue"), 0.35), pch = 16, cex = 0.6)
+plot(pca$x[, 1:2], col = ifelse(ytr == 1, "firebrick", "steelblue"), pch = 16, cex = 0.5)
 legend("topright", c("normal", "pneumonia"), col = c("steelblue", "firebrick"), pch = 16)
 ```
 
-The X-rays with pneumonia are brighter in the lungs on average (opacities, in red on the difference map) and
-less contrasted. The map also shows a framing effect: in sick children the lungs fill more of the image and
-the neck shows less (blue band at the top). This is where the investigation starts. Ten components hold about
-70 % of the variance and 100 hold more than 90 %: neighbouring pixels say almost the same thing, which is why we
-reduce the dimension (linear or kernel PCA) before LDA, QDA, the SVM and the neural network.
+The X-rays with pneumonia are brighter in the lungs on average (in red on the difference map) and less
+contrasted. The map also shows a framing effect: in sick children the lungs fill more of the image and the neck
+shows less (blue band at the top). This is where the investigation starts. Ten components hold about 70 % of
+the variance and 100 hold more than 90 %, which is why we reduce the dimension before LDA, QDA, the SVM and the
+neural network.
 
 # Models
 
 ## Baselines
 
-The majority class (always "pneumonia", AUC 0.5) and a logistic regression on two numbers per image, its mean
-intensity and its contrast.
+Always "pneumonia" (AUC 0.5), and a logistic regression on two numbers per image: its mean intensity and its
+contrast.
 
-```{r baselines, eval = need("reports/results/model_majority.csv", "reports/results/model_intensity_contrast.csv")}
-share <- mean(ytr)
-save_model("majority", rep(share, length(yval)), rep(share, length(yte)))
+```{r baselines, eval = refaire}
+sauver("majority", rep(mean(ytr), length(yval)), rep(mean(ytr), length(yte)))
 
-two_features <- function(X) data.frame(intensity = rowMeans(X), contrast = apply(X, 1, sd))
-train_df <- two_features(Xtr)
+deux <- function(X) data.frame(intensity = rowMeans(X), contrast = apply(X, 1, sd))
+train_df <- deux(Xtr)
 train_df$y <- ytr
 fit <- glm(y ~ intensity + contrast, data = train_df, family = binomial)
 summary(fit)$coefficients
-save_model("intensity_contrast", predict(fit, two_features(Xval), type = "response"),
-           predict(fit, two_features(Xte), type = "response"))
+sauver("intensity_contrast", predict(fit, deux(Xval), type = "response"), predict(fit, deux(Xte), type = "response"))
 ```
 
-## Penalised logistic regression
+## Ridge and lasso logistic regression
 
-Ridge (`alpha = 0`) and lasso (`alpha = 1`) on the 4,096 pixels. $\lambda$ is chosen by 5-fold
-cross-validation on the AUC, with the 1-SE rule: the largest $\lambda$ whose score is within one standard error
-of the best.
+On the 4,096 pixels, with `cv.glmnet` on our 5 folds. $\lambda$ is chosen with the 1-SE rule.
 
-```{r logit, eval = need("reports/results/logit_selection.csv", "reports/results/preds/ridge_coefs.rds", "reports/results/preds/lasso_coefs.rds")}
+```{r logit, eval = refaire}
 selection <- NULL
-for (name in c("ridge", "lasso")) {
+for (alpha in c(0, 1)) {
+  nom <- ifelse(alpha == 0, "ridge", "lasso")
   set.seed(seed)
-  cv <- cv.glmnet(Xtr, ytr, family = "binomial", alpha = ifelse(name == "ridge", 0, 1),
-                  foldid = folds, type.measure = "auc")
+  cv <- cv.glmnet(Xtr, ytr, family = "binomial", alpha = alpha, foldid = fold, type.measure = "auc")
   i <- which(cv$lambda == cv$lambda.1se)
-  selection <- rbind(selection, data.frame(model = name, lambda = cv$lambda.1se, auc_cv = cv$cvm[i], nonzero = cv$nzero[i]))
-  p_val <- as.numeric(predict(cv, Xval, s = "lambda.1se", type = "response"))
-  p_test <- as.numeric(predict(cv, Xte, s = "lambda.1se", type = "response"))
-  save_model(name, p_val, p_test, list(lambda = cv$lambda.1se, auc_cv = cv$cvm[i]))
-  saveRDS(as.numeric(coef(cv, s = "lambda.1se"))[-1], paste0("reports/results/preds/", name, "_coefs.rds"))
+  selection <- rbind(selection, data.frame(model = nom, lambda = cv$lambda.1se, auc_cv = cv$cvm[i], nonzero = cv$nzero[i]))
+  sauver(nom, as.numeric(predict(cv, Xval, s = "lambda.1se", type = "response")),
+         as.numeric(predict(cv, Xte, s = "lambda.1se", type = "response")),
+         list(lambda = cv$lambda.1se, auc_cv = cv$cvm[i]))
+  saveRDS(as.numeric(coef(cv, s = "lambda.1se"))[-1], paste0("reports/results/preds/", nom, "_coefs.rds"))
 }
 write.csv(selection, "reports/results/logit_selection.csv", row.names = FALSE)
 ```
 
 ```{r logit-results, fig.width = 8, fig.height = 4}
-show_table(results("logit_selection.csv"), caption = "Selected lambda (1-SE rule), cross-validated AUC and number of non-zero pixels.")
+read.csv("reports/results/logit_selection.csv")
 par(mfrow = c(1, 2), mar = c(0.3, 0.3, 1.6, 0.3))
-for (name in c("ridge", "lasso"))
-  show_map(readRDS(paste0("reports/results/preds/", name, "_coefs.rds")), hcl.colors(101, "Blue-Red 3"), paste(name, "coefficients"))
+for (nom in c("ridge", "lasso")) {
+  b <- readRDS(paste0("reports/results/preds/", nom, "_coefs.rds"))
+  affiche(b, hcl.colors(101, "Blue-Red 3"), zlim = c(-1, 1) * max(abs(b)), main = paste(nom, "coefficients"))
+}
 ```
 
-The ridge spreads its weights over areas we can read: the upper lungs push towards pneumonia, the neck,
-shoulders and mediastinum towards normal. The lasso keeps a hundred or so scattered pixels. With strongly
-correlated pixels it picks one per group, so its map is hard to read, for the same AUC.
+The ridge spreads its weights over areas we can read: the lungs push towards pneumonia, the neck, shoulders and
+mediastinum towards normal. The lasso keeps about a hundred scattered pixels, so its map is hard to read, for a
+similar AUC.
 
 ## Models on principal components
 
-LDA and QDA cannot work on the raw pixels: there are more pixels (4,096) than normal images (about 1,200), so
-the covariance matrices cannot be estimated. We first project the images on their first $k$ principal
-components. The SVM and the neural network also work on these components.
+LDA and QDA cannot work on the raw pixels: there are more pixels (4,096) than normal images (about 1,200). We
+first project the images on their first $k$ principal components. The SVM and the neural network also use these
+components. In cross-validation the PCA is fitted on the training part of each fold only; we compute it once per
+fold with 200 components and take the first $k$ columns.
 
-To keep cross-validation honest, the PCA is fitted on the training part of each fold only. We compute it once
-per fold, with 200 components, and every model then takes the first $k$ columns.
-
-```{r fold-pca, eval = need("reports/results/da_grid.csv", "reports/results/svm_grid.csv", "reports/results/nnet_grid.csv")}
-fold_pca <- list()
-for (f in 1:5) {
-  pca_f <- prcomp(Xtr[folds != f, ], rank. = 200)
-  fold_pca[[f]] <- list(train = pca_f$x, test = predict(pca_f, Xtr[folds == f, ]))
+```{r fold-pca, eval = refaire}
+pca_folds <- list()
+for (k in 1:K) {
+  p <- prcomp(Xtr[fold != k, ], rank. = 200)
+  pca_folds[[k]] <- list(train = p$x, test = predict(p, Xtr[fold == k, ]))
 }
 ```
 
 ```{r full-pca}
-# PCA of the whole training set, used for the final fits
-pca <- prcomp(Xtr, rank. = 200)
+# ACP sur tout l'ensemble d'apprentissage, pour les modèles finaux
 Ztr <- pca$x
 Zval <- predict(pca, Xval)
 Zte <- predict(pca, Xte)
@@ -357,333 +279,284 @@ Zte <- predict(pca, Xte)
 
 ### LDA and QDA
 
-```{r da, eval = need("reports/results/da_grid.csv", "reports/results/model_lda.csv", "reports/results/model_qda.csv")}
+```{r da, eval = refaire}
 k_values <- c(5, 10, 20, 50, 100, 200)
-grid <- expand.grid(k = k_values, model = c("lda", "qda"), stringsAsFactors = FALSE)
-grid <- grid[!(grid$model == "qda" & grid$k == 200), ]   # 200 components: QDA covariance too unstable
+grid <- rbind(data.frame(k = k_values, model = "lda"), data.frame(k = k_values[-6], model = "qda"))
 grid$auc_cv <- NA
 for (j in 1:nrow(grid)) {
-  method <- if (grid$model[j] == "lda") lda else qda
-  k <- grid$k[j]
-  auc_folds <- numeric(5)
-  for (f in 1:5) {
-    fit <- method(fold_pca[[f]]$train[, 1:k], factor(ytr[folds != f]))
-    auc_folds[f] <- get_auc(ytr[folds == f], predict(fit, fold_pca[[f]]$test[, 1:k])$posterior[, "1"])
+  nc <- grid$k[j]
+  auc_k <- numeric(K)
+  for (k in 1:K) {
+    train <- pca_folds[[k]]$train[, 1:nc]
+    test <- pca_folds[[k]]$test[, 1:nc]
+    fit <- if (grid$model[j] == "lda") lda(train, factor(ytr[fold != k])) else qda(train, factor(ytr[fold != k]))
+    auc_k[k] <- auc(ytr[fold == k], predict(fit, test)$posterior[, "1"], direction = "<", quiet = TRUE)
   }
-  grid$auc_cv[j] <- mean(auc_folds)
+  grid$auc_cv[j] <- mean(auc_k)
 }
-grid
 write.csv(grid, "reports/results/da_grid.csv", row.names = FALSE)
 
-for (name in c("lda", "qda")) {
-  g <- grid[grid$model == name, ]
-  k <- g$k[which.max(g$auc_cv)]
-  method <- if (name == "lda") lda else qda
-  fit <- method(Ztr[, 1:k], factor(ytr))
-  save_model(name, predict(fit, Zval[, 1:k])$posterior[, "1"], predict(fit, Zte[, 1:k])$posterior[, "1"],
-             list(k = k, auc_cv = max(g$auc_cv)))
-}
+nc <- grid$k[grid$model == "lda"][which.max(grid$auc_cv[grid$model == "lda"])]
+fit <- lda(Ztr[, 1:nc], factor(ytr))
+sauver("lda", predict(fit, Zval[, 1:nc])$posterior[, "1"], predict(fit, Zte[, 1:nc])$posterior[, "1"],
+       list(k = nc, auc_cv = max(grid$auc_cv[grid$model == "lda"])))
+
+nc <- grid$k[grid$model == "qda"][which.max(grid$auc_cv[grid$model == "qda"])]
+fit <- qda(Ztr[, 1:nc], factor(ytr))
+sauver("qda", predict(fit, Zval[, 1:nc])$posterior[, "1"], predict(fit, Zte[, 1:nc])$posterior[, "1"],
+       list(k = nc, auc_cv = max(grid$auc_cv[grid$model == "qda"])))
 ```
 
 ```{r da-results}
-show_table(results("da_grid.csv"), caption = "Cross-validated AUC by number of components.")
+read.csv("reports/results/da_grid.csv")
 ```
 
 ### Kernel PCA + LDA
 
-The PCA above is linear: each component is a weighted sum of pixels. A kernel PCA (lecture 11, `kpca` in
-`kernlab`) does the same thing in the space of a Gaussian kernel, so its components can capture non-linear
-shapes. We then put a plain LDA on these components and compare it with the LDA on the linear PCA.
+The PCA above is linear. A kernel PCA (lecture 11, `kpca` in `kernlab`) does the same thing with a Gaussian
+kernel $\exp(-\sigma \lVert x - x' \rVert^2)$, so its components can follow non-linear shapes. We put the same LDA
+on these components. The width of the kernel is taken relative to the typical distance between two images:
+$\sigma = s / d^2$, with $d^2$ the median squared distance. $s$ and $k$ are chosen by 5-fold cross-validation.
 
-The kernel is $\exp(-\sigma \lVert x - x' \rVert^2)$. Its width only makes sense relative to the typical distance
-between two images, so we take $\sigma = s / d^2$, where $d^2$ is the median squared distance between training
-images, and choose $s$ and the number of components $k$ by 5-fold cross-validation. The kernel PCA is fitted
-again on each training fold, like the linear one.
-
-```{r kpca, eval = need("reports/results/kpca_grid.csv", "reports/results/model_kpca_lda.csv")}
+```{r kpca, eval = refaire}
 set.seed(seed)
-some <- sample(nrow(Xtr), 300)
-d2 <- median(dist(Xtr[some, ])^2)   # typical squared distance between two images
+d2 <- median(dist(Xtr[sample(nrow(Xtr), 300), ])^2)
 d2
 
 k_values <- c(10, 20, 50, 100)
-grid <- expand.grid(k = k_values, s = c(0.5, 1, 2))
-grid$auc_cv <- NA
-for (s in unique(grid$s)) {
-  auc_folds <- matrix(NA, 5, length(k_values))
-  for (f in 1:5) {
-    kp <- kpca(Xtr[folds != f, ], kernel = "rbfdot", kpar = list(sigma = s / d2), features = max(k_values))
-    Za <- rotated(kp)
-    Zb <- predict(kp, Xtr[folds == f, ])
-    for (j in seq_along(k_values)) {
-      k <- k_values[j]
-      fit <- lda(Za[, 1:k], factor(ytr[folds != f]))
-      auc_folds[f, j] <- get_auc(ytr[folds == f], predict(fit, Zb[, 1:k])$posterior[, "1"])
+grid <- NULL
+for (s in c(0.5, 1, 2)) {
+  auc_k <- matrix(NA, K, length(k_values))
+  for (k in 1:K) {
+    kp <- kpca(Xtr[fold != k, ], kernel = "rbfdot", kpar = list(sigma = s / d2), features = 100)
+    train <- rotated(kp)
+    test <- predict(kp, Xtr[fold == k, ])
+    for (j in 1:length(k_values)) {
+      nc <- k_values[j]
+      fit <- lda(train[, 1:nc], factor(ytr[fold != k]))
+      auc_k[k, j] <- auc(ytr[fold == k], predict(fit, test[, 1:nc])$posterior[, "1"], direction = "<", quiet = TRUE)
     }
   }
-  grid$auc_cv[grid$s == s] <- colMeans(auc_folds)
-  print(grid[grid$s == s, ])
+  grid <- rbind(grid, data.frame(k = k_values, s = s, auc_cv = colMeans(auc_k)))
 }
 write.csv(grid, "reports/results/kpca_grid.csv", row.names = FALSE)
 
 best <- grid[which.max(grid$auc_cv), ]
 kp <- kpca(Xtr, kernel = "rbfdot", kpar = list(sigma = best$s / d2), features = best$k)
-fit <- lda(rotated(kp)[, 1:best$k], factor(ytr))
-save_model("kpca_lda", predict(fit, predict(kp, Xval)[, 1:best$k])$posterior[, "1"],
-           predict(fit, predict(kp, Xte)[, 1:best$k])$posterior[, "1"],
-           list(k = best$k, s = best$s, sigma = best$s / d2, auc_cv = best$auc_cv))
+fit <- lda(rotated(kp), factor(ytr))
+sauver("kpca_lda", predict(fit, predict(kp, Xval))$posterior[, "1"], predict(fit, predict(kp, Xte))$posterior[, "1"],
+       list(k = best$k, s = best$s, sigma = best$s / d2, auc_cv = best$auc_cv))
 ```
 
 ```{r kpca-results}
-show_table(results("kpca_grid.csv"), caption = "Kernel PCA + LDA: cross-validated AUC by number of components k and kernel width s.")
-show_table(results("da_grid.csv")[results("da_grid.csv")$model == "lda", ], caption = "For comparison: LDA on the linear PCA.")
+read.csv("reports/results/kpca_grid.csv")
 ```
 
 ### SVM with a Gaussian kernel
 
-`ksvm` from `kernlab`, as in the lecture. The grid covers the number of components $k$, the cost $C$ and the
-kernel width $\sigma$. Since the squared distance between two points grows with $k$, we take
-$\sigma = \gamma / k$ and vary $\gamma$. `ksvm` scales the components itself. The score is the decision value,
-which is enough for the AUC.
+`ksvm` from `kernlab`, as in TD9. The grid covers the number of components $k$, the cost $C$ and the kernel
+width. The squared distance between two points grows with $k$, so we take $\sigma = \gamma / k$. The score is
+the decision value, turned so that high values mean pneumonia.
 
-```{r svm-function}
-# Fits an RBF SVM on Za and returns its decision values on each matrix of Zb_list.
-svm_scores <- function(Za, ya, Zb_list, C, sigma) {
-  fit <- ksvm(Za, factor(ya), type = "C-svc", kernel = "rbfdot", kpar = list(sigma = sigma), C = C)
-  # kernlab does not say which class gets the positive values: orient them towards pneumonia
-  sign <- ifelse(mean(predict(fit, Za, type = "decision")[ya == 1]) > 0, 1, -1)
-  lapply(Zb_list, function(Zb) sign * as.numeric(predict(fit, Zb, type = "decision")))
-}
-```
-
-```{r svm, eval = need("reports/results/svm_grid.csv", "reports/results/model_svm.csv")}
+```{r svm, eval = refaire}
 grid <- expand.grid(k = c(20, 50, 100), C = c(1, 10, 100), gamma = c(0.25, 1, 4))
 grid$auc_cv <- NA
 for (j in 1:nrow(grid)) {
-  k <- grid$k[j]
-  auc_folds <- numeric(5)
-  for (f in 1:5) {
-    s <- svm_scores(fold_pca[[f]]$train[, 1:k], ytr[folds != f], list(fold_pca[[f]]$test[, 1:k]),
-                    C = grid$C[j], sigma = grid$gamma[j] / k)
-    auc_folds[f] <- get_auc(ytr[folds == f], s[[1]])
+  nc <- grid$k[j]
+  auc_k <- numeric(K)
+  for (k in 1:K) {
+    train <- pca_folds[[k]]$train[, 1:nc]
+    fit <- ksvm(train, factor(ytr[fold != k]), type = "C-svc", kernel = "rbfdot",
+                kpar = list(sigma = grid$gamma[j] / nc), C = grid$C[j])
+    sens <- ifelse(mean(predict(fit, train, type = "decision")[ytr[fold != k] == 1]) > 0, 1, -1)
+    score <- sens * predict(fit, pca_folds[[k]]$test[, 1:nc], type = "decision")
+    auc_k[k] <- auc(ytr[fold == k], as.numeric(score), direction = "<", quiet = TRUE)
   }
-  grid$auc_cv[j] <- mean(auc_folds)
+  grid$auc_cv[j] <- mean(auc_k)
 }
 write.csv(grid, "reports/results/svm_grid.csv", row.names = FALSE)
 
 best <- grid[which.max(grid$auc_cv), ]
-s <- svm_scores(Ztr[, 1:best$k], ytr, list(Zval[, 1:best$k], Zte[, 1:best$k]), C = best$C, sigma = best$gamma / best$k)
-save_model("svm", s[[1]], s[[2]], list(k = best$k, C = best$C, gamma = best$gamma, auc_cv = best$auc_cv))
+fit <- ksvm(Ztr[, 1:best$k], factor(ytr), type = "C-svc", kernel = "rbfdot",
+            kpar = list(sigma = best$gamma / best$k), C = best$C)
+sens <- ifelse(mean(predict(fit, Ztr[, 1:best$k], type = "decision")[ytr == 1]) > 0, 1, -1)
+sauver("svm", sens * as.numeric(predict(fit, Zval[, 1:best$k], type = "decision")),
+       sens * as.numeric(predict(fit, Zte[, 1:best$k], type = "decision")),
+       list(k = best$k, C = best$C, gamma = best$gamma, auc_cv = best$auc_cv))
 ```
 
 ```{r svm-results}
-g <- results("svm_grid.csv")
-show_table(head(g[order(-g$auc_cv), ], 8), caption = "SVM: the 8 best of 27 settings (sigma = gamma / k).")
+grid <- read.csv("reports/results/svm_grid.csv")
+head(grid[order(-grid$auc_cv), ], 8)
 ```
 
 ### Neural network with one hidden layer
 
-`nnet`, as in the lecture on neural networks: one hidden layer, logistic output, weight decay. On 4,096 pixels
-it would have hundreds of thousands of weights, so it works on the scaled principal components. We choose $k$,
-the number of hidden units and the decay by 5-fold cross-validation.
+`nnet`, as in the lecture: one hidden layer, logistic output, weight decay. On 4,096 pixels it would have
+hundreds of thousands of weights, so it works on the principal components, scaled. $k$, the number of hidden
+units and the decay are chosen by 5-fold cross-validation.
 
-```{r nnet-function}
-nnet_scores <- function(Za, ya, Zb_list, size, decay) {
-  centre <- colMeans(Za)
-  spread <- apply(Za, 2, sd)
-  set.seed(seed)
-  fit <- nnet(scale(Za, centre, spread), ya, size = size, decay = decay, entropy = TRUE,
-              maxit = 500, MaxNWts = 10000, trace = FALSE)
-  lapply(Zb_list, function(Zb) as.numeric(predict(fit, scale(Zb, centre, spread))))
-}
-```
-
-```{r nnet, eval = need("reports/results/nnet_grid.csv", "reports/results/model_mlp.csv")}
+```{r nnet, eval = refaire}
 grid <- expand.grid(k = c(20, 50, 100), size = c(5, 10, 20), decay = c(0.1, 1))
 grid$auc_cv <- NA
 for (j in 1:nrow(grid)) {
-  k <- grid$k[j]
-  auc_folds <- numeric(5)
-  for (f in 1:5) {
-    s <- nnet_scores(fold_pca[[f]]$train[, 1:k], ytr[folds != f], list(fold_pca[[f]]$test[, 1:k]),
-                     size = grid$size[j], decay = grid$decay[j])
-    auc_folds[f] <- get_auc(ytr[folds == f], s[[1]])
+  nc <- grid$k[j]
+  auc_k <- numeric(K)
+  for (k in 1:K) {
+    train <- pca_folds[[k]]$train[, 1:nc]
+    m <- colMeans(train); s <- apply(train, 2, sd)
+    set.seed(seed)
+    fit <- nnet(scale(train, m, s), ytr[fold != k], size = grid$size[j], decay = grid$decay[j],
+                entropy = TRUE, maxit = 500, MaxNWts = 10000, trace = FALSE)
+    score <- predict(fit, scale(pca_folds[[k]]$test[, 1:nc], m, s))
+    auc_k[k] <- auc(ytr[fold == k], as.numeric(score), direction = "<", quiet = TRUE)
   }
-  grid$auc_cv[j] <- mean(auc_folds)
+  grid$auc_cv[j] <- mean(auc_k)
 }
 write.csv(grid, "reports/results/nnet_grid.csv", row.names = FALSE)
 
 best <- grid[which.max(grid$auc_cv), ]
-s <- nnet_scores(Ztr[, 1:best$k], ytr, list(Zval[, 1:best$k], Zte[, 1:best$k]), size = best$size, decay = best$decay)
-save_model("mlp", s[[1]], s[[2]], list(k = best$k, size = best$size, decay = best$decay, auc_cv = best$auc_cv))
+m <- colMeans(Ztr[, 1:best$k]); s <- apply(Ztr[, 1:best$k], 2, sd)
+set.seed(seed)
+fit <- nnet(scale(Ztr[, 1:best$k], m, s), ytr, size = best$size, decay = best$decay,
+            entropy = TRUE, maxit = 500, MaxNWts = 10000, trace = FALSE)
+sauver("mlp", as.numeric(predict(fit, scale(Zval[, 1:best$k], m, s))), as.numeric(predict(fit, scale(Zte[, 1:best$k], m, s))),
+       list(k = best$k, size = best$size, decay = best$decay, auc_cv = best$auc_cv))
 ```
 
 ```{r nnet-results}
-g <- results("nnet_grid.csv")
-show_table(head(g[order(-g$auc_cv), ], 8), caption = "One-hidden-layer network: the 8 best of 18 settings.")
+grid <- read.csv("reports/results/nnet_grid.csv")
+head(grid[order(-grid$auc_cv), ], 8)
 ```
 
 ## Random forest
 
 `randomForest` on the raw pixels. `mtry` and the minimum leaf size are chosen with the out-of-bag AUC (300
-trees); the final forest has 200 trees. The out-of-bag votes of an image only come from trees that did not see
-it, so no cross-validation is needed.
+trees): each image is only voted on by the trees that did not see it, so no cross-validation is needed. The
+final forest has 200 trees.
 
-```{r rf, eval = need("reports/results/rf_grid.csv", "reports/results/model_random_forest.csv", "reports/results/preds/rf_importance.rds")}
-if (file.exists("reports/results/rf_grid.csv") && !rerun) {
-  grid <- results("rf_grid.csv")   # the grid is the slow part: reuse it if it is already there
-} else {
-  grid <- expand.grid(mtry = c(16, 64, 256), nodesize = c(1, 10))
-  grid$auc_oob <- NA
-  for (j in 1:nrow(grid)) {
-    set.seed(seed)
-    fit <- randomForest(Xtr, factor(ytr), ntree = 300, mtry = grid$mtry[j], nodesize = grid$nodesize[j])
-    grid$auc_oob[j] <- get_auc(ytr, fit$votes[, "1"])
-    print(grid[j, ])
-  }
-  write.csv(grid, "reports/results/rf_grid.csv", row.names = FALSE)
+```{r rf, eval = refaire}
+grid <- expand.grid(mtry = c(16, 64, 256), nodesize = c(1, 10))
+grid$auc_oob <- NA
+for (j in 1:nrow(grid)) {
+  set.seed(seed)
+  fit <- randomForest(Xtr, factor(ytr), ntree = 300, mtry = grid$mtry[j], nodesize = grid$nodesize[j])
+  grid$auc_oob[j] <- auc(ytr, fit$votes[, "1"], direction = "<", quiet = TRUE)
 }
+write.csv(grid, "reports/results/rf_grid.csv", row.names = FALSE)
 
 best <- grid[which.max(grid$auc_oob), ]
 set.seed(seed)
 fit <- randomForest(Xtr, factor(ytr), ntree = 200, mtry = best$mtry, nodesize = best$nodesize)
-save_model("random_forest", predict(fit, Xval, type = "prob")[, "1"], predict(fit, Xte, type = "prob")[, "1"],
-           list(mtry = best$mtry, nodesize = best$nodesize, auc_oob = best$auc_oob))
-saveRDS(as.numeric(importance(fit)), "reports/results/preds/rf_importance.rds")   # mean decrease in Gini
+sauver("random_forest", predict(fit, Xval, type = "prob")[, "1"], predict(fit, Xte, type = "prob")[, "1"],
+       list(mtry = best$mtry, nodesize = best$nodesize, auc_oob = best$auc_oob))
+saveRDS(as.numeric(importance(fit)), "reports/results/preds/rf_importance.rds")
 ```
 
 ```{r rf-results, fig.width = 4.5, fig.height = 4.5}
-show_table(results("rf_grid.csv"), caption = "Out-of-bag AUC by mtry and minimum leaf size.")
+read.csv("reports/results/rf_grid.csv")
 par(mar = c(0.3, 0.3, 1.6, 0.3))
-show_map(readRDS("reports/results/preds/rf_importance.rds"), hcl.colors(100, "YlOrRd", rev = TRUE),
-         "pixel importance (Gini)", symmetric = FALSE)
+affiche(readRDS("reports/results/preds/rf_importance.rds"), hcl.colors(100, "YlOrRd", rev = TRUE), main = "pixel importance (Gini)")
 ```
 
 ## Convolutional network
 
-The lecture builds CNNs with `keras`. We use `torch`, which runs in R without Python and on the Mac GPU. The
-network has three blocks (3x3 convolution, batch normalisation, ReLU, 2x2 max pooling), then an average over
-the whole image and one output. Thanks to this average, the same network works at 28, 64 or 128 px.
+The lecture builds CNNs with `keras`; we use `torch`, which runs in R without Python. The network has three
+blocks (3x3 convolution, batch normalisation, ReLU, 2x2 max pooling), then an average over the image and one
+output. Its settings (dropout, random shifts of the image) and its number of epochs are chosen on 20 % of the
+training set kept aside, by early stopping. The validation set stays reserved for the threshold.
 
-To choose its settings we keep 20 % of the training set aside (stratified). We try dropout, weight decay and
-random shifts of the image (data augmentation), and we keep the epoch with the best AUC on that part (early
-stopping). The validation set stays reserved for the threshold.
-
-```{r cnn-functions}
+```{r cnn-functions, eval = refaire}
 library(torch)
-device <- if (backends_mps_is_available()) {
-  torch_device("mps")
-} else if (cuda_is_available()) {
-  torch_device("cuda")
-} else {
-  torch_device("cpu")
-}
-device
+device <- if (cuda_is_available()) torch_device("cuda") else if (backends_mps_is_available()) torch_device("mps") else torch_device("cpu")
 
+bloc <- function(n_in, n_out) nn_sequential(nn_conv2d(n_in, n_out, 3, padding = 1), nn_batch_norm2d(n_out), nn_relu(), nn_max_pool2d(2))
 cnn <- nn_module(
   initialize = function(dropout = 0) {
-    block <- function(n_in, n_out) {
-      nn_sequential(nn_conv2d(n_in, n_out, 3, padding = 1), nn_batch_norm2d(n_out), nn_relu(), nn_max_pool2d(2))
-    }
-    self$features <- nn_sequential(block(1, 16), block(16, 32), block(32, 64))
+    self$features <- nn_sequential(bloc(1, 16), bloc(16, 32), bloc(32, 64))
     self$dropout <- nn_dropout(dropout)
     self$output <- nn_linear(64, 1)
   },
   forward = function(x) {
-    x <- self$features(x)
-    x <- torch_flatten(nnf_adaptive_avg_pool2d(x, c(1, 1)), start_dim = 2)
+    x <- torch_flatten(nnf_adaptive_avg_pool2d(self$features(x), c(1, 1)), start_dim = 2)
     self$output(self$dropout(x))
   }
 )
 
-# n x p matrix of pixels -> n x 1 x r x r tensor (the pixels are stored row by row)
-to_tensor <- function(X) {
-  r <- as.integer(sqrt(ncol(X)))
-  torch_tensor(unname(X), dtype = torch_float())$view(c(nrow(X), 1L, r, r))
-}
+# matrice n x 4096 -> tenseur n x 1 x 64 x 64
+en_tenseur <- function(X) torch_tensor(unname(X), dtype = torch_float())$view(c(nrow(X), 1, 64, 64))
 
-# Random shift of up to `shift` pixels in each direction. No left-right flip: the heart is on the left.
-random_shift <- function(x, shift) {
-  if (shift == 0) return(x)
-  torch_roll(x, shifts = sample(-shift:shift, 2, replace = TRUE), dims = c(3, 4))
-}
-
-predict_cnn <- function(net, X) {
+predire_cnn <- function(net, X) {
   net$eval()
   p <- NULL
   with_no_grad({
-    for (rows in split(1:nrow(X), ceiling(1:nrow(X) / 128))) {
-      out <- torch_sigmoid(net(to_tensor(X[rows, , drop = FALSE])$to(device = device)))
-      p <- c(p, as.numeric(out$cpu()))
-    }
+    for (lignes in split(1:nrow(X), ceiling(1:nrow(X) / 128)))
+      p <- c(p, as.numeric(torch_sigmoid(net(en_tenseur(X[lignes, , drop = FALSE])$to(device = device)))$cpu()))
   })
   p
 }
 
-# Stratified hold-out: 20 % of each class
-holdout_rows <- function(y, share = 0.2) {
-  set.seed(seed)
-  c(sample(which(y == 0), round(share * sum(y == 0))), sample(which(y == 1), round(share * sum(y == 1))))
-}
-
-# Adam + binary cross-entropy. With X_hold, the hold-out AUC is computed after each epoch, and with
-# keep_best = TRUE the network goes back to its best epoch at the end.
-train_cnn <- function(X, y, epochs, dropout = 0, decay = 0, shift = 0, X_hold = NULL, y_hold = NULL,
-                      keep_best = FALSE, run_seed = seed) {
-  set.seed(run_seed)
-  torch_manual_seed(run_seed)
+# Adam + entropie croisée. Avec X_hold, AUC sur la partie mise de côté après chaque époque ;
+# avec garder = TRUE, on revient à la meilleure époque à la fin.
+entrainer_cnn <- function(X, y, epochs, dropout, decay, shift, X_hold = NULL, y_hold = NULL, garder = FALSE, graine = seed) {
+  set.seed(graine)
+  torch_manual_seed(graine)
   net <- cnn(dropout)$to(device = device)
-  optimizer <- optim_adam(net$parameters, lr = 1e-3, weight_decay = decay)
-  x_all <- to_tensor(X)$to(device = device)
-  y_all <- torch_tensor(matrix(y, ncol = 1), dtype = torch_float())$to(device = device)
+  opt <- optim_adam(net$parameters, lr = 1e-3, weight_decay = decay)
+  x <- en_tenseur(X)$to(device = device)
+  yt <- torch_tensor(matrix(y, ncol = 1), dtype = torch_float())$to(device = device)
   auc_hold <- numeric(0)
-  best_weights <- NULL
-  for (epoch in 1:epochs) {
+  for (e in 1:epochs) {
     net$train()
-    for (rows in split(sample(nrow(X)), ceiling(1:nrow(X) / 64))) {
-      optimizer$zero_grad()
-      loss <- nnf_binary_cross_entropy_with_logits(net(random_shift(x_all[rows, , , ], shift)), y_all[rows, ])
+    for (lignes in split(sample(nrow(X)), ceiling(1:nrow(X) / 64))) {
+      xb <- x[lignes, , , ]
+      if (shift > 0) xb <- torch_roll(xb, shifts = sample(-shift:shift, 2, replace = TRUE), dims = c(3, 4))   # décalage aléatoire
+      opt$zero_grad()
+      loss <- nnf_binary_cross_entropy_with_logits(net(xb), yt[lignes, ])
       loss$backward()
-      optimizer$step()
+      opt$step()
     }
-    gc()   # on the Mac GPU, R does not see the memory held by tensors: free it explicitly
+    gc()
     if (!is.null(X_hold)) {
-      auc_hold[epoch] <- get_auc(y_hold, predict_cnn(net, X_hold))
-      if (keep_best && auc_hold[epoch] == max(auc_hold)) {
-        best_weights <- lapply(net$state_dict(), function(w) w$clone())
-      }
+      auc_hold[e] <- auc(y_hold, predire_cnn(net, X_hold), direction = "<", quiet = TRUE)
+      if (garder && auc_hold[e] == max(auc_hold)) meilleur <- lapply(net$state_dict(), function(w) w$clone())
     }
   }
-  if (keep_best) net$load_state_dict(best_weights)
+  if (garder) net$load_state_dict(meilleur)
   list(net = net, auc_hold = auc_hold)
+}
+
+# 20 % de chaque classe mis de côté
+mettre_de_cote <- function(y) {
+  set.seed(seed)
+  c(sample(which(y == 0), round(0.2 * sum(y == 0))), sample(which(y == 1), round(0.2 * sum(y == 1))))
 }
 ```
 
-```{r cnn, eval = need("reports/results/cnn_grid.csv", "reports/results/model_cnn.csv", "reports/results/preds/cnn.pt", "reports/results/preds/cnn_curves.rds")}
-hold <- holdout_rows(ytr)
+```{r cnn, eval = refaire}
+hold <- mettre_de_cote(ytr)
 grid <- expand.grid(dropout = c(0, 0.5), decay = 1e-3, shift = c(0, 4))
 curves <- list()
 for (j in 1:nrow(grid)) {
-  run <- train_cnn(Xtr[-hold, ], ytr[-hold], epochs = 20, dropout = grid$dropout[j], decay = grid$decay[j],
-                   shift = grid$shift[j], X_hold = Xtr[hold, ], y_hold = ytr[hold])
+  run <- entrainer_cnn(Xtr[-hold, ], ytr[-hold], epochs = 20, dropout = grid$dropout[j], decay = grid$decay[j],
+                       shift = grid$shift[j], X_hold = Xtr[hold, ], y_hold = ytr[hold])
   curves[[j]] <- run$auc_hold
 }
 grid$auc_hold <- sapply(curves, max)
 grid$epochs <- sapply(curves, which.max)
-grid
 write.csv(grid, "reports/results/cnn_grid.csv", row.names = FALSE)
 saveRDS(curves, "reports/results/preds/cnn_curves.rds")
 
-# final fit on the whole training set, with the number of epochs found above
+# modèle final sur tout l'apprentissage, avec le nombre d'époques trouvé
 best <- grid[which.max(grid$auc_hold), ]
-final <- train_cnn(Xtr, ytr, epochs = best$epochs, dropout = best$dropout, decay = best$decay, shift = best$shift)
+final <- entrainer_cnn(Xtr, ytr, epochs = best$epochs, dropout = best$dropout, decay = best$decay, shift = best$shift)
 torch_save(final$net, "reports/results/preds/cnn.pt")
-save_model("cnn", predict_cnn(final$net, Xval), predict_cnn(final$net, Xte),
-           list(dropout = best$dropout, decay = best$decay, shift = best$shift, epochs = best$epochs, auc_hold = best$auc_hold))
+sauver("cnn", predire_cnn(final$net, Xval), predire_cnn(final$net, Xte),
+       list(dropout = best$dropout, decay = best$decay, shift = best$shift, epochs = best$epochs, auc_hold = best$auc_hold))
 ```
 
 ```{r cnn-results, fig.width = 6, fig.height = 4}
-show_table(results("cnn_grid.csv"), caption = "CNN: hold-out AUC (20 % of the training set) and best epoch.")
+read.csv("reports/results/cnn_grid.csv")
 curves <- readRDS("reports/results/preds/cnn_curves.rds")
 matplot(sapply(curves, identity), type = "l", lty = 1, col = 1:4, ylim = c(0.97, 1),
         xlab = "epoch", ylab = "hold-out AUC", main = "CNN learning curves (4 settings)")
@@ -692,244 +565,263 @@ matplot(sapply(curves, identity), type = "l", lty = 1, col = 1:4, ylim = c(0.97,
 # Comparison of the models
 
 Validation and test results, an "oracle" balanced accuracy (Youden threshold chosen on the test set itself,
-impossible in practice, to separate the threshold problem from the rest), and a paired DeLong test against the
-best model on validation.
+impossible in practice) and a paired DeLong test against the best model on validation.
 
-```{r compare}
+```{r compare, eval = refaire}
 models <- c("majority", "intensity_contrast", "ridge", "lasso", "lda", "kpca_lda", "qda", "svm", "random_forest", "mlp", "cnn")
-all_metrics <- do.call(rbind, lapply(models, function(m) results(paste0("model_", m, ".csv"))[, 1:14]))
-val <- all_metrics[all_metrics$set == "val", c("model", "auc", "bal_acc")]
-test <- all_metrics[all_metrics$set == "test", c("model", "auc", "auc_low", "auc_high", "sensitivity", "specificity", "bal_acc", "threshold")]
-comparison <- merge(val, test, by = "model", suffixes = c("_val", "_test"))
-comparison <- comparison[match(models, comparison$model), ]
+comparison <- NULL
+for (m in models) {
+  r <- read.csv(paste0("reports/results/model_", m, ".csv"))
+  comparison <- rbind(comparison, data.frame(model = m, auc_val = r$auc[1], bal_acc_val = r$bal_acc[1],
+                                             r[2, c("auc", "auc_low", "auc_high", "sensitivity", "specificity", "bal_acc", "threshold")]))
+}
+names(comparison)[names(comparison) == "auc"] <- "auc_test"
+names(comparison)[names(comparison) == "bal_acc"] <- "bal_acc_test"
 
-preds <- lapply(models, function(m) readRDS(paste0("reports/results/preds/", m, ".rds")))
-names(preds) <- models
-test_roc <- function(m) roc(preds[[m]]$test$y, preds[[m]]$test$p, levels = c(0, 1), direction = "<", quiet = TRUE)
+roc_test <- list()
+for (m in models) {
+  p <- readRDS(paste0("reports/results/preds/", m, ".rds"))$test
+  roc_test[[m]] <- roc(p$y, p$p, levels = c(0, 1), direction = "<", quiet = TRUE)
+}
 
+# meilleure précision équilibrée possible sur le test (seuil choisi sur le test lui-même)
 comparison$bal_acc_oracle <- sapply(models, function(m) {
-  y <- preds[[m]]$test$y; p <- preds[[m]]$test$p
-  evaluate(y, p, youden_threshold(y, p))$bal_acc
+  s <- coords(roc_test[[m]], "best", best.method = "youden", ret = c("sensitivity", "specificity"), transpose = FALSE)[1, ]
+  (s$sensitivity + s$specificity) / 2
 })
-best_model <- comparison$model[comparison$model != "majority"][which.max(comparison$auc_val[comparison$model != "majority"])]
+
+best_model <- comparison$model[-1][which.max(comparison$auc_val[-1])]
 comparison$p_delong <- sapply(models, function(m) {
-  if (m %in% c(best_model, "majority")) return(NA)
-  roc.test(test_roc(best_model), test_roc(m), method = "delong", paired = TRUE)$p.value
+  if (m %in% c(best_model, "majority")) NA else roc.test(roc_test[[best_model]], roc_test[[m]], method = "delong", paired = TRUE)$p.value
 })
 write.csv(comparison, "reports/results/comparison.csv", row.names = FALSE)
-cat("best model on validation:", best_model, "\n")
-show_table(comparison, caption = "Validation and test results (threshold chosen on validation).")
 
-# How the CNN scores move between validation and test
-cnn_threshold <- comparison$threshold[comparison$model == "cnn"]
+# scores du CNN : part des images au-dessus du seuil, par classe, en validation et en test
+p_cnn <- readRDS("reports/results/preds/cnn.rds")
+seuil <- comparison$threshold[comparison$model == "cnn"]
 shift_table <- NULL
 for (s in c("val", "test")) for (cl in 0:1) {
-  p <- preds$cnn[[s]]$p[preds$cnn[[s]]$y == cl]
+  p <- p_cnn[[s]]$p[p_cnn[[s]]$y == cl]
   shift_table <- rbind(shift_table, data.frame(set = s, class = ifelse(cl == 1, "pneumonia", "normal"),
-                                               median = median(p), share_above = mean(p >= cnn_threshold)))
+                                               median = median(p), share_above = mean(p >= seuil)))
 }
 write.csv(shift_table, "reports/results/score_shift.csv", row.names = FALSE)
-show_table(shift_table, caption = "CNN: median score and share of images above the threshold, per class and set.")
+```
+
+```{r compare-results}
+comparison <- read.csv("reports/results/comparison.csv")
+kable(comparison, digits = 3, caption = "Validation and test results (threshold chosen on validation).")
+read.csv("reports/results/score_shift.csv")
 ```
 
 ```{r compare-roc, fig.width = 6, fig.height = 5.6}
-colours <- c(ridge = "grey60", lasso = "#7b3294", lda = "#a6611a", kpca_lda = "#dfc27d", svm = "#e66101",
-             random_forest = "#1b9e77", mlp = "#2c7bb6", cnn = "#d7191c")
-plot(test_roc("cnn"), col = colours["cnn"], lwd = 2, legacy.axes = TRUE, main = "ROC curves on the test set")
-for (m in names(colours)) plot(test_roc(m), col = colours[m], lwd = 1.5, add = TRUE)
-legend("bottomright", paste0(names(colours), " (AUC ", round(comparison$auc_test[match(names(colours), comparison$model)], 3), ")"),
-       col = colours, lwd = 2, cex = 0.85)
+couleurs <- c(ridge = "grey60", lasso = "#7b3294", lda = "#a6611a", kpca_lda = "#dfc27d", svm = "#e66101",
+              random_forest = "#1b9e77", mlp = "#2c7bb6", cnn = "#d7191c")
+for (m in names(couleurs)) {
+  p <- readRDS(paste0("reports/results/preds/", m, ".rds"))$test
+  plot(roc(p$y, p$p, levels = c(0, 1), direction = "<", quiet = TRUE), col = couleurs[m], lwd = 1.5,
+       legacy.axes = TRUE, add = m != "ridge", main = "ROC curves on the test set")
+}
+legend("bottomright", paste0(names(couleurs), " (AUC ", round(comparison$auc_test[match(names(couleurs), comparison$model)], 3), ")"),
+       col = couleurs, lwd = 2, cex = 0.85)
+```
+
+## Other thresholds
+
+The Youden threshold weighs both errors equally. A missed pneumonia costs more than a false alarm, so we also
+look at the naive threshold (0.5, or 0 for the SVM decision value) and at a clinical one: the highest threshold
+that keeps at least 95 % sensitivity on validation. For each, sensitivity, specificity and $F_2$ on the test set.
+
+```{r thresholds}
+f2 <- function(y, p, s) {
+  tp <- sum(p >= s & y == 1); fp <- sum(p >= s & y == 0)
+  se <- tp / sum(y == 1); pr <- tp / max(tp + fp, 1)
+  c(sens = se, spec = 1 - fp / sum(y == 0), F2 = 5 * pr * se / (4 * pr + se))
+}
+thr <- NULL
+for (m in comparison$model) {
+  p <- readRDS(paste0("reports/results/preds/", m, ".rds"))
+  naive <- ifelse(m == "svm", 0, 0.5)
+  s <- sort(unique(p$val$p), decreasing = TRUE)
+  clinical <- s[which(sapply(s, function(t) mean(p$val$p[p$val$y == 1] >= t)) >= 0.95)[1]]
+  thr <- rbind(thr, data.frame(model = m, t(f2(p$test$y, p$test$p, naive)), t(f2(p$test$y, p$test$p, clinical))))
+}
+names(thr) <- c("model", "sens_naive", "spec_naive", "F2_naive", "sens_clinical", "spec_clinical", "F2_clinical")
+kable(thr, digits = 3)
 ```
 
 # Investigation: does the model look at the disease?
 
-**Question.** The class means and the drop on the test set suggest *shortcut learning*: the models may use
-cues that go with the label without being the disease (framing, body size, imaging conditions).
+The class means and the drop on the test set suggest *shortcut learning*: the models may use cues that go with
+the label without being the disease (framing, body size, imaging conditions).
 
-**Experiments.**
-
-* **(A) Retraining on masked images.** We replace a region of every image by the mean training image, both
-  for training and for testing, and retrain the SVM (once) and the CNN (two seeds). Five versions: the full
-  image; the centre only (central square, 60 % of the side); the periphery only; the four corners only
-  (squares of 15 % of the side, outside the chest); the top strip only (12 % of the height: neck and
-  shoulders).
-* **(B) Masking at test time only**, on the main CNN trained on full images: which regions does this model use?
+* **(A) Retraining on masked images.** We replace a region of every image by the mean training image, both for
+  training and for testing, and retrain the SVM (once) and the CNN (two seeds). Five versions: the full image;
+  the centre only (central square, 60 % of the side); the periphery only; the four corners only (squares of
+  15 % of the side, outside the chest); the top strip only (12 % of the height: neck and shoulders).
+* **(B) Masking at test time only**, on the main CNN trained on full images.
 * **(C) Saliency** of the main CNN: the absolute gradient of its output with respect to each pixel, averaged
   over the test set, and the share of it that falls in the centre.
 
 ```{r mask-setup}
-r <- 64
-pixel_row <- rep(1:r, each = r)    # pixels are stored row by row
-pixel_col <- rep(1:r, times = r)
-b <- round(0.2 * r)
-centre <- pixel_row > b & pixel_row <= r - b & pixel_col > b & pixel_col <= r - b
-cc <- round(0.15 * r)
-corners <- (pixel_row <= cc | pixel_row > r - cc) & (pixel_col <= cc | pixel_col > r - cc)
-top <- pixel_row <= round(0.12 * r)
-mean_image <- colMeans(Xtr)
+ligne <- rep(1:64, each = 64)      # pixels rangés ligne par ligne
+colonne <- rep(1:64, times = 64)
+centre <- ligne > 13 & ligne <= 51 & colonne > 13 & colonne <= 51               # carré central, 60 % du côté
+coins <- (ligne <= 10 | ligne > 54) & (colonne <= 10 | colonne > 54)            # 4 carrés de 15 % du côté
+haut <- ligne <= 8                                                              # bande du haut, 12 % de la hauteur
+regions <- list(full = rep(TRUE, 4096), centre_only = centre, periphery_only = !centre,
+                corners_only = coins, top_only = haut)
+mean(centre)
 
-# keeps only the pixels of `visible`, the others get the value of the mean image
-keep_only <- function(X, visible) {
+mean_image <- colMeans(Xtr)
+# garde les pixels visibles, remplace les autres par l'image moyenne
+masquer <- function(X, visible) {
   X[, !visible] <- matrix(mean_image[!visible], nrow(X), sum(!visible), byrow = TRUE)
   X
 }
-regions <- list(full = rep(TRUE, r * r), centre_only = centre, periphery_only = !centre,
-                corners_only = corners, top_only = top)
-svm_best <- settings_of("svm")
-cnn_best <- settings_of("cnn")
-
-# SVM and CNN with the settings selected above
-fit_svm <- function(Xa, ya, Xb_list) {
-  k <- svm_best$k
-  pca_a <- prcomp(Xa, rank. = k)
-  svm_scores(pca_a$x, ya, lapply(Xb_list, function(X) predict(pca_a, X)), C = svm_best$C, sigma = svm_best$gamma / k)
-}
-fit_cnn <- function(Xa, ya, Xb_list, run_seed = seed, shift = cnn_best$shift) {
-  hold <- holdout_rows(ya)
-  run <- train_cnn(Xa[-hold, ], ya[-hold], epochs = 20, dropout = cnn_best$dropout, decay = cnn_best$decay,
-                   shift = shift, X_hold = Xa[hold, ], y_hold = ya[hold], keep_best = TRUE, run_seed = run_seed)
-  scores <- lapply(Xb_list, function(X) predict_cnn(run$net, X))
-  rm(run); gc()
-  scores
-}
-mean(centre)   # share of the image in the central region
 ```
 
-```{r mask-retrain, eval = rerun || !file.exists(file.path(root, "reports/results/masking_retrain.csv")) || length(unique(results("masking_retrain.csv")$region)) < 5}
-# (A) one region at a time, appended to the file so that an interrupted run can resume
-out_file <- "reports/results/masking_retrain.csv"
-done <- if (file.exists(out_file)) unique(read.csv(out_file)$region) else NULL
-for (region in setdiff(names(regions), done)) {
-  visible <- regions[[region]]
-  Xa <- keep_only(Xtr, visible)
-  Xb <- list(keep_only(Xval, visible), keep_only(Xte, visible))
-  s <- fit_svm(Xa, ytr, Xb)
-  rows <- data.frame(region = region, model = "svm", run = 1, auc_val = get_auc(yval, s[[1]]), auc_test = get_auc(yte, s[[2]]))
+```{r mask-retrain, eval = refaire}
+svm_best <- read.csv("reports/results/model_svm.csv")[1, ]
+cnn_best <- read.csv("reports/results/model_cnn.csv")[1, ]
+retrain <- NULL
+for (r in names(regions)) {
+  Xa <- masquer(Xtr, regions[[r]]); Xv <- masquer(Xval, regions[[r]]); Xt <- masquer(Xte, regions[[r]])
+
+  # SVM, avec les réglages choisis plus haut
+  nc <- svm_best$k
+  p <- prcomp(Xa, rank. = nc)
+  fit <- ksvm(p$x, factor(ytr), type = "C-svc", kernel = "rbfdot", kpar = list(sigma = svm_best$gamma / nc), C = svm_best$C)
+  sens <- ifelse(mean(predict(fit, p$x, type = "decision")[ytr == 1]) > 0, 1, -1)
+  retrain <- rbind(retrain, data.frame(region = r, model = "svm", run = 1,
+    auc_val = auc(yval, sens * as.numeric(predict(fit, predict(p, Xv), type = "decision")), direction = "<", quiet = TRUE),
+    auc_test = auc(yte, sens * as.numeric(predict(fit, predict(p, Xt), type = "decision")), direction = "<", quiet = TRUE)))
+
+  # CNN, deux graines
+  hold <- mettre_de_cote(ytr)
   for (run in 1:2) {
-    s <- fit_cnn(Xa, ytr, Xb, run_seed = 18 + run)
-    rows <- rbind(rows, data.frame(region = region, model = "cnn", run = run,
-                                   auc_val = get_auc(yval, s[[1]]), auc_test = get_auc(yte, s[[2]])))
+    res <- entrainer_cnn(Xa[-hold, ], ytr[-hold], epochs = 20, dropout = cnn_best$dropout, decay = cnn_best$decay,
+                         shift = cnn_best$shift, X_hold = Xa[hold, ], y_hold = ytr[hold], garder = TRUE, graine = 18 + run)
+    retrain <- rbind(retrain, data.frame(region = r, model = "cnn", run = run,
+      auc_val = auc(yval, predire_cnn(res$net, Xv), direction = "<", quiet = TRUE),
+      auc_test = auc(yte, predire_cnn(res$net, Xt), direction = "<", quiet = TRUE)))
   }
-  print(rows, digits = 4)
-  write.table(rows, out_file, sep = ",", append = file.exists(out_file), col.names = !file.exists(out_file), row.names = FALSE)
 }
+write.csv(retrain, "reports/results/masking_retrain.csv", row.names = FALSE)
 ```
 
-```{r mask-test, eval = need("reports/results/masking_test.csv", "reports/results/saliency.csv", "reports/results/preds/saliency.rds")}
-# (B) main CNN, masking at test time only
+```{r mask-test, eval = refaire}
+# (B) CNN principal, masquage au test seulement
 net <- torch_load("reports/results/preds/cnn.pt")$to(device = device)
 masking_test <- NULL
-for (region in names(regions)) {
-  masking_test <- rbind(masking_test, data.frame(
-    region = region,
-    auc_val = get_auc(yval, predict_cnn(net, keep_only(Xval, regions[[region]]))),
-    auc_test = get_auc(yte, predict_cnn(net, keep_only(Xte, regions[[region]])))))
+for (r in names(regions)) {
+  masking_test <- rbind(masking_test, data.frame(region = r,
+    auc_val = auc(yval, predire_cnn(net, masquer(Xval, regions[[r]])), direction = "<", quiet = TRUE),
+    auc_test = auc(yte, predire_cnn(net, masquer(Xte, regions[[r]])), direction = "<", quiet = TRUE)))
 }
 write.csv(masking_test, "reports/results/masking_test.csv", row.names = FALSE)
 
-# (C) saliency: |d output / d pixel| on the test images
+# (C) saillance : |d sortie / d pixel| sur les images de test
 net$eval()
-gradients <- NULL
-for (rows in split(1:nrow(Xte), ceiling(1:nrow(Xte) / 128))) {
-  x <- to_tensor(Xte[rows, , drop = FALSE])$to(device = device)$requires_grad_(TRUE)
+grad <- NULL
+for (lignes in split(1:nrow(Xte), ceiling(1:nrow(Xte) / 128))) {
+  x <- en_tenseur(Xte[lignes, , drop = FALSE])$to(device = device)$requires_grad_(TRUE)
   net(x)$sum()$backward()
-  gradients <- rbind(gradients, as.matrix(x$grad$abs()$view(c(length(rows), -1))$cpu()))
+  grad <- rbind(grad, as.matrix(x$grad$abs()$view(c(length(lignes), -1))$cpu()))
 }
-saliency <- rbind(normal = colMeans(gradients[yte == 0, ]), pneumonia = colMeans(gradients[yte == 1, ]))
+saliency <- rbind(normal = colMeans(grad[yte == 0, ]), pneumonia = colMeans(grad[yte == 1, ]))
 saveRDS(saliency, "reports/results/preds/saliency.rds")
 write.csv(data.frame(class = rownames(saliency), saliency_centre = rowSums(saliency[, centre]) / rowSums(saliency),
                      area_centre = mean(centre)), "reports/results/saliency.csv", row.names = FALSE)
 ```
 
 ```{r mask-results}
-retrain <- results("masking_retrain.csv")
+retrain <- read.csv("reports/results/masking_retrain.csv")
 retrain_mean <- aggregate(cbind(auc_val, auc_test) ~ region + model, retrain, mean)
-show_table(retrain_mean[order(retrain_mean$model, match(retrain_mean$region, names(regions))), ],
-           caption = "(A) Retraining on masked images (CNN: mean of two seeds).")
-show_table(results("masking_test.csv"), caption = "(B) Main CNN, masking at test time only.")
-show_table(results("saliency.csv"), caption = "(C) Share of the CNN saliency in the central region.")
+kable(retrain_mean, digits = 3, caption = "(A) Retraining on masked images (CNN: mean of two seeds).")
+kable(read.csv("reports/results/masking_test.csv"), digits = 3, caption = "(B) Main CNN, masking at test time only.")
+kable(read.csv("reports/results/saliency.csv"), digits = 3, caption = "(C) Share of the CNN saliency in the central region.")
 ```
 
 ```{r mask-figure, fig.width = 10, fig.height = 3.6}
 saliency <- readRDS("reports/results/preds/saliency.rds")
 par(mfrow = c(1, 3), mar = c(0.3, 0.3, 1.6, 0.3))
-show_image(mean_image, main = "mean image and central region")
-rect(b / r, b / r, 1 - b / r, 1 - b / r, border = "gold", lwd = 2)
-show_map(saliency["normal", ], hcl.colors(100, "inferno"), "CNN saliency, normal", symmetric = FALSE)
-show_map(saliency["pneumonia", ], hcl.colors(100, "inferno"), "CNN saliency, pneumonia", symmetric = FALSE)
+affiche(mean_image, main = "mean image and central region")
+rect(0.2, 0.2, 0.8, 0.8, border = "gold", lwd = 2)
+affiche(saliency["normal", ], hcl.colors(100, "inferno"), main = "CNN saliency, normal")
+affiche(saliency["pneumonia", ], hcl.colors(100, "inferno"), main = "CNN saliency, pneumonia")
 ```
 
 # Figures of the report
 
-The figures of the PDF report, drawn from the saved results.
-
-```{r report-figures}
+```{r report-figures, eval = refaire}
 out <- "reports/figures/report"
 th <- theme_minimal(base_size = 10) +
   theme(panel.grid.minor = element_blank(), legend.position = "bottom", plot.title = element_text(face = "bold", size = 10))
-model_labels <- c(majority = "Majority class", intensity_contrast = "Intensity + contrast", ridge = "Ridge logistic",
-                  lasso = "Lasso logistic", lda = "PCA + LDA", kpca_lda = "Kernel PCA + LDA", qda = "PCA + QDA", svm = "PCA + RBF SVM",
-                  random_forest = "Random forest", mlp = "PCA + neural net", cnn = "CNN")
+labels <- c(intensity_contrast = "Intensity + contrast", ridge = "Ridge logistic", lasso = "Lasso logistic",
+            lda = "PCA + LDA", kpca_lda = "Kernel PCA + LDA", qda = "PCA + QDA", svm = "PCA + RBF SVM",
+            random_forest = "Random forest", mlp = "PCA + neural net", cnn = "CNN")
+bleu_rouge <- hcl.colors(101, "Blue-Red 3")
 
-# Figure 1: examples at 128 px, mean pneumonia image and difference of the means at 64 px
-big <- load_pneumonia(128)
+# Figure 1 : exemples en 128 px, image moyenne pneumonie et différence des moyennes
+big <- charger(128)
 set.seed(7)
-examples <- c(sample(which(big$y == 0 & big$split == "train"), 2), sample(which(big$y == 1 & big$split == "train"), 2))
+ex <- c(sample(which(big$y == 0 & big$split == "train"), 2), sample(which(big$y == 1 & big$split == "train"), 2))
 png(file.path(out, "fig1_data.png"), width = 2100, height = 400, res = 200)
 par(mfrow = c(1, 6), mar = c(0.2, 0.2, 1.4, 0.2), cex.main = 0.85)
-for (i in examples) show_image(big$X[i, ], main = ifelse(big$y[i] == 1, "pneumonia", "normal"))
-show_image(mean_pneumonia, main = "mean pneumonia")
-show_map(mean_pneumonia - mean_normal, hcl.colors(101, "Blue-Red 3"), "pneumonia - normal")
+for (i in ex) affiche(big$X[i, ], main = ifelse(big$y[i] == 1, "pneumonia", "normal"))
+affiche(mean_pneumonia, main = "mean pneumonia")
+affiche(diff_means, bleu_rouge, zlim = c(-1, 1) * max(abs(diff_means)), main = "pneumonia - normal")
 dev.off()
 rm(big)
 
-# Figure 2: (a) validation and test AUC; (b) CNN scores on validation and test
+# Figure 2 : (a) AUC validation et test ; (b) scores du CNN
 cm <- comparison[comparison$model != "majority", ]
-cm$label <- factor(model_labels[cm$model], rev(model_labels[cm$model]))
+cm$label <- factor(labels[cm$model], rev(labels[cm$model]))
 long <- rbind(data.frame(label = cm$label, set = "validation", auc = cm$auc_val, low = NA, high = NA),
               data.frame(label = cm$label, set = "test", auc = cm$auc_test, low = cm$auc_low, high = cm$auc_high))
 plot_a <- ggplot(long, aes(auc, label, colour = set)) +
   geom_errorbar(aes(xmin = low, xmax = high), width = 0, orientation = "y", na.rm = TRUE) + geom_point(size = 2) +
   scale_colour_manual(values = c(validation = "grey55", test = "black"), name = NULL) +
   labs(x = "AUC", y = NULL, title = "(a) Validation vs official test") + th
-scores <- rbind(data.frame(set = "validation", y = preds$cnn$val$y, p = preds$cnn$val$p),
-                data.frame(set = "test", y = preds$cnn$test$y, p = preds$cnn$test$p))
+scores <- rbind(data.frame(set = "validation", y = p_cnn$val$y, p = p_cnn$val$p),
+                data.frame(set = "test", y = p_cnn$test$y, p = p_cnn$test$p))
 scores$class <- ifelse(scores$y == 1, "pneumonia", "normal")
 scores$set <- factor(scores$set, c("validation", "test"))
 plot_b <- ggplot(scores, aes(pmin(pmax(p, 1e-4), 1 - 1e-4), fill = class)) +
   geom_histogram(bins = 30, position = "identity", alpha = 0.6) + facet_wrap(~set, ncol = 1, scales = "free_y") +
-  geom_vline(xintercept = cnn_threshold, linetype = 2) +
+  geom_vline(xintercept = seuil, linetype = 2) +
   scale_x_continuous(trans = "logit", breaks = c(0.001, 0.01, 0.1, 0.5, 0.9, 0.99)) +
   scale_fill_manual(values = c(normal = "steelblue", pneumonia = "firebrick"), name = NULL) +
   labs(x = "predicted probability (logit scale)", y = "images", title = "(b) CNN scores and threshold\nchosen on validation") + th
 ggsave(file.path(out, "fig2_comparison.png"), plot_a + plot_b + plot_layout(widths = c(1, 1.15)), width = 7.4, height = 3.3, dpi = 220)
 
-# Figure 3: maps and masking (investigation)
+# Figure 3 : cartes et masquage
 png(file.path(out, "fig4a_maps.png"), width = 1800, height = 480, res = 200)
 par(mfrow = c(1, 4), mar = c(0.2, 0.2, 1.4, 0.2), cex.main = 0.8)
-show_image(mean_image, main = "masked regions")
+affiche(mean_image, main = "masked regions")
 rect(0.2, 0.2, 0.8, 0.8, border = "gold", lwd = 2)
 for (x0 in c(0, 0.85)) for (y0 in c(0, 0.85)) rect(x0, y0, x0 + 0.15, y0 + 0.15, border = "cyan", lwd = 2)
 rect(0.01, 0.88, 0.99, 0.99, border = "magenta", lwd = 2, lty = 2)
-show_map(readRDS("reports/results/preds/ridge_coefs.rds"), hcl.colors(101, "Blue-Red 3"), "ridge coefficients")
-show_map(readRDS("reports/results/preds/rf_importance.rds"), hcl.colors(100, "YlOrRd", rev = TRUE), "forest importance", symmetric = FALSE)
-show_map(colMeans(saliency), hcl.colors(100, "inferno"), "CNN saliency (test)", symmetric = FALSE)
+b <- readRDS("reports/results/preds/ridge_coefs.rds")
+affiche(b, bleu_rouge, zlim = c(-1, 1) * max(abs(b)), main = "ridge coefficients")
+affiche(readRDS("reports/results/preds/rf_importance.rds"), hcl.colors(100, "YlOrRd", rev = TRUE), main = "forest importance")
+affiche(colMeans(saliency), hcl.colors(100, "inferno"), main = "CNN saliency (test)")
 dev.off()
 
-region_labels <- c(full = "full\nimage", centre_only = "centre\nonly", periphery_only = "periphery\nonly",
-                   corners_only = "4 corners\nonly", top_only = "top strip\nonly")
+noms_regions <- c(full = "full\nimage", centre_only = "centre\nonly", periphery_only = "periphery\nonly",
+                  corners_only = "4 corners\nonly", top_only = "top strip\nonly")
 bars <- rbind(data.frame(retrain_mean[, 1:2], set = "validation", auc = retrain_mean$auc_val),
               data.frame(retrain_mean[, 1:2], set = "test", auc = retrain_mean$auc_test))
-bars$region <- factor(region_labels[bars$region], region_labels)
+bars$region <- factor(noms_regions[bars$region], noms_regions)
 bars$set <- factor(bars$set, c("validation", "test"))
-bars$label <- model_labels[bars$model]
+bars$label <- labels[bars$model]
 masking_plot <- ggplot(bars, aes(region, auc, fill = set)) + geom_col(position = position_dodge(0.75), width = 0.7) +
   geom_text(aes(label = sprintf("%.3f", auc)), position = position_dodge(0.75), vjust = -0.3, size = 2.6) +
   facet_wrap(~label) + coord_cartesian(ylim = c(0.5, 1.02)) +
   scale_fill_manual(values = c(validation = "grey70", test = "grey25"), name = NULL) +
   labs(x = "region visible at training and test time", y = "AUC", title = "Retraining on masked images") + th
 ggsave(file.path(out, "fig4b_masking.png"), masking_plot, width = 7.4, height = 2.6, dpi = 220)
-
 ```
 
 # Session
