@@ -1,0 +1,177 @@
+---
+title: "How to build a classifier that detects pneumonia on paediatric chest X-rays"
+subtitle: "PneumoniaMNIST: comparing the methods of the course, and checking what the models actually look at. SY19, Fall 2026"
+date: "December 2026"
+lang: en
+output:
+  pdf_document:
+    latex_engine: xelatex
+    number_sections: true
+    fig_caption: true
+geometry: "left=1.8cm,right=1.8cm,top=1.6cm,bottom=1.8cm"
+fontsize: 10pt
+mainfont: "Helvetica Neue"
+colorlinks: true
+linkcolor: "black"
+urlcolor: "blue"
+header-includes:
+  - \usepackage{booktabs}
+  - \usepackage{float}
+  - \floatplacement{figure}{htbp}
+  - \renewcommand{\topfraction}{0.9}
+  - \renewcommand{\bottomfraction}{0.8}
+  - \renewcommand{\textfraction}{0.07}
+  - \renewcommand{\floatpagefraction}{0.85}
+  - \setlength{\parskip}{3pt}
+  - \usepackage{titlesec}
+  - \titlespacing*{\section}{0pt}{8pt}{3pt}
+  - \titlespacing*{\subsection}{0pt}{6pt}{2pt}
+  - \usepackage{caption}
+  - \captionsetup{font=small,labelfont=bf,skip=2pt}
+  - \usepackage[most]{tcolorbox}
+  - \newtcolorbox{keybox}{colback=gray!7,colframe=gray!40,boxrule=0.4pt,arc=1mm,left=4pt,right=4pt,top=2pt,bottom=2pt}
+---
+
+```{r setup, include = FALSE}
+# Render from the repository root, after pneumonia_notebook.Rmd:
+#   Rscript -e 'rmarkdown::render("reports/pneumonia_report.Rmd")'
+# Every number is read from reports/results/ and every figure from reports/figures/report/,
+# both written by the notebook.
+knitr::opts_knit$set(root.dir = normalizePath(".."))
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE, fig.align = "center")
+```
+
+```{r data}
+m   <- function(f) read.csv(file.path("reports/results", f))
+fig <- function(f) knitr::include_graphics(normalizePath(file.path("reports/figures/report", f)))
+nb  <- function(x, d = 3) formatC(x, format = "f", digits = d)
+pc  <- function(x, d = 1) formatC(100 * x, format = "f", digits = d)
+ent <- function(x) formatC(x, format = "d", big.mark = ",")
+cmp <- m("comparison.csv"); cl <- m("classes.csv"); acp <- m("pca_variance.csv")
+r <- function(k) cmp[cmp$model == k, ]
+hp <- function(k) m(paste0("model_", k, ".csv"))[1, ]
+dec <- m("score_shift.csv")
+best <- cmp$model[cmp$model != "majority" & is.na(cmp$p_delong)]   # best model on validation
+labels <- c(intensity_contrast = "intensity + contrast", ridge = "ridge logistic", lasso = "lasso logistic",
+            lda = "PCA + LDA", kpca_lda = "kernel PCA + LDA", qda = "PCA + QDA", svm = "PCA + SVM",
+            random_forest = "random forest", mlp = "PCA + neural net", cnn = "CNN")
+drop <- cmp$auc_val - cmp$auc_test
+drop <- drop[cmp$model != "majority"]
+kp <- m("kpca_grid.csv")
+mq <- m("masking_retrain.csv")
+amq <- aggregate(cbind(auc_val, auc_test) ~ region + model, mq, mean)
+q <- function(v, mo, j = "auc_test") amq[amq$region == v & amq$model == mo, j]
+mt <- m("masking_test.csv"); sal <- m("saliency.csv")
+```
+
+\vspace{-6pt}
+
+\begin{keybox}
+\textbf{Summary.} We try to detect pneumonia on `r ent(sum(cl$n))` chest X-rays of children (PneumoniaMNIST) with ten classifiers from the course, from a penalised logistic regression to a small CNN, including a kernel PCA. On the validation set they all look excellent. On the official test set, which was extracted separately, they lose up to `r nb(max(drop), 2)` AUC, mostly because they flag healthy children as sick. The best models (`r paste(labels[cmp$model[order(-cmp$auc_test)][1:3]], collapse = ", ")`) reach about `r nb(mean(sort(cmp$auc_test, decreasing = TRUE)[1:3]), 2)` test AUC. We then ask what the models really look at, by hiding parts of the images. A CNN that only sees \emph{the four corners of the image}, outside the chest, still reaches `r nb(q("corners_only", "cnn", "auc_val"), 2)` validation AUC: the images carry a signal that has little to do with the lungs, and the models use it.
+\end{keybox}
+
+# Problem and data
+
+Pneumonia is the leading infectious cause of death in children under five. It is diagnosed on a chest X-ray read by a radiologist, and radiologists are scarce where the disease is common. A classifier that sorts the X-rays could help, but only if it looks at the right thing.
+
+**Data.** [PneumoniaMNIST](https://medmnist.com/) contains frontal X-rays of children aged 1 to 5 from a hospital in Guangzhou, cropped to a square and shrunk to 28, 64 or 128 grey pixels. The split is fixed: `r ent(cl$n[cl$set=="train"])` images for training, `r ent(cl$n[cl$set=="val"])` for validation and `r ent(cl$n[cl$set=="test"])` for test. The validation images come from the same pool as the training ones; the test images were extracted separately. We work at 64 px, so each image is a vector of 4,096 pixels. These pixels are very redundant: 10 principal components already hold `r pc(acp$cum_var[10], 0)` % of the variance.
+
+```{r fig1, fig.cap = "Examples (128 px), mean pneumonia image, and difference of the class means, pneumonia minus normal (64 px). The lungs are brighter in sick children (red), but the framing differs too: in normal X-rays, the neck and shoulders show more (blue, top).", out.width = "100%"}
+fig("fig1_data.png")
+```
+
+# Protocol
+
+Every model goes through the same three steps.
+
+1. **Tuning on the training set only**, by stratified 5-fold cross-validation, written as a loop over the folds as in the labs. Anything learned from the data, such as a PCA, is fitted again inside each fold, so the images of the left-out fold never help to build the model.
+2. **Choosing a threshold on the validation set.** Each model gives a probability; we keep the threshold that maximises sensitivity + specificity (Youden index).
+3. **Evaluating once on the test set**, without changing anything afterwards.
+
+We judge the models by their AUC. It does not depend on a threshold, and it is not fooled by the imbalance: answering "pneumonia" every time gives `r pc(cl$share_pneumonia[cl$set=="train"], 0)` % accuracy on the training set, but an AUC of 0.5. To compare two models on the same test images we use a paired DeLong test.
+
+# Models and results
+
+We use the packages of the course (`glm`, `glmnet`, `MASS`, `kernlab`, `randomForest`, `nnet`, `pROC`). The only exception is the CNN, written with `torch`, because `keras` would need Python.
+
+- **Intensity + contrast:** a logistic regression on two numbers per image, its mean brightness and its contrast. It tells us how far we get without looking at shapes.
+- **Ridge and lasso logistic** on the 4,096 pixels (`cv.glmnet`), with $\lambda$ chosen by cross-validation and the 1-SE rule.
+- **PCA + LDA** and **PCA + QDA:** LDA and QDA cannot work on raw pixels, because there are more pixels than normal images (about 1,200) and the covariance matrices cannot be estimated. We first project the images on $k$ principal components (`prcomp`); $k$ is chosen by cross-validation (`r hp("lda")$k` for LDA).
+- **Kernel PCA + LDA:** the same LDA, but on the components of a kernel PCA with a Gaussian kernel (`kpca`, lecture 11). These components can follow non-linear shapes, which a linear PCA cannot. We choose the number of components (`r hp("kpca_lda")$k`) and the width of the kernel by cross-validation.
+- **PCA + SVM:** `ksvm` with a Gaussian kernel on `r hp("svm")$k` components; $k$, the cost $C$ and the kernel width come from a grid of 27 settings.
+- **Random forest:** `randomForest` directly on the pixels. The number of pixels tried at each split (`r hp("random_forest")$mtry`) and the leaf size are chosen with the out-of-bag error, so no cross-validation is needed.
+- **PCA + neural network:** `nnet` with one hidden layer (`r hp("mlp")$size` units, weight decay `r hp("mlp")$decay`) on `r hp("mlp")$k` components, all three chosen by cross-validation.
+- **CNN:** three convolution blocks and one output. Its settings (dropout, random shifts of the image) and its number of epochs are chosen on 20 % of the training set kept aside, by early stopping.
+
+```{r tab1}
+k <- c("intensity_contrast", "ridge", "lasso", "lda", "kpca_lda", "qda", "svm", "random_forest", "mlp", "cnn")
+lab <- c("Intensity + contrast", "Ridge logistic", "Lasso logistic", "PCA + LDA", "Kernel PCA + LDA", "PCA + QDA",
+         "PCA + RBF SVM", "Random forest", "PCA + neural net", "CNN")
+x <- cmp[match(k, cmp$model), ]
+t1 <- data.frame(Model = lab, `Val. AUC` = nb(x$auc_val),
+                 `Test AUC [95 % CI]` = sprintf("%s [%s; %s]", nb(x$auc_test), nb(x$auc_low), nb(x$auc_high)),
+                 Sens. = nb(x$sensitivity, 2), Spec. = nb(x$specificity, 2), `Bal. acc.` = nb(x$bal_acc_test, 2),
+                 `Bal. acc. oracle` = nb(x$bal_acc_oracle, 2),
+                 `DeLong p` = ifelse(is.na(x$p_delong), "—", ifelse(x$p_delong < 0.001, "< 0.001", nb(x$p_delong, 2))),
+                 check.names = FALSE)
+knitr::kable(t1, format = "latex", booktabs = TRUE, align = "lccccccc",
+             caption = paste0("Results on the official test set (624 images), with the threshold chosen on validation. Oracle: balanced accuracy with the best threshold chosen on the test set itself, which is impossible in practice. p: paired DeLong test against the best model on validation (", labels[best], ").")) |>
+  gsub(pattern = "\\\\begin\\{table\\}", replacement = "\\\\begin{table}[H]\\\\small")
+```
+
+```{r fig2, fig.cap = "(a) AUC on validation (grey) and on the test set (black, 95 \\% DeLong CI). (b) CNN scores: on the test set, many normal X-rays (blue) fall above the threshold chosen on validation (dashed line).", out.width = "100%"}
+fig("fig2_comparison.png")
+```
+
+**What the comparison shows.**
+
+- **Simple models do almost as well as the CNN.** The best three on the test set are `r paste(labels[cmp$model[order(-cmp$auc_test)][1:3]], collapse = ", ")`, with test AUCs of `r paste(nb(sort(cmp$auc_test, decreasing = TRUE)[1:3]), collapse = ", ")`. Two global numbers per image (intensity and contrast) already give `r nb(r("intensity_contrast")$auc_test, 2)`, so part of the signal has nothing to do with the shape of the lungs.
+- **The kernel PCA.** With the kernel PCA, the LDA reaches `r nb(r("kpca_lda")$auc_test)` test AUC, against `r nb(r("lda")$auc_test)` with the linear PCA (cross-validated AUC `r nb(hp("kpca_lda")$auc_cv)` against `r nb(hp("lda")$auc_cv)`). The non-linear components separate the classes better, and the gain holds on the test set. The LDA then comes close to the SVM, which uses the same Gaussian kernel (p = `r nb(r("kpca_lda")$p_delong, 2)` against it). The chosen setting (`r hp("kpca_lda")$k` components, the widest kernel) is on the edge of our grid, so a larger grid might do slightly better.
+- **The ridge map can be read** (figure 3a): bright lungs push towards pneumonia, a visible neck and shoulders push towards normal. The lasso gets a similar AUC with only `r m("logit_selection.csv")$nonzero[2]` scattered pixels, and its map says little.
+- **Every model does worse on the test set**, by `r nb(min(drop), 2)` to `r nb(max(drop), 2)` AUC. The errors are mostly healthy children flagged as sick: the CNN puts `r pc(dec$share_above[dec$set=="test" & dec$class=="normal"], 0)` % of the normal test X-rays above its threshold, against `r pc(dec$share_above[dec$set=="val" & dec$class=="normal"], 0)` % on validation (figure 2b). Even with the best possible threshold (oracle column), the balanced accuracy stays below its validation value for every model except the intensity baseline. The normal test X-rays simply look different, which made us wonder what the models had learned.
+
+# Investigation: what do the models look at?
+
+**Idea.** The difference of the class means (figure 1) is not only in the lungs: it also shows the framing, the neck and the shoulders. A model could then use cues that go with the label in this dataset without being the disease (the size of the child, how they were positioned, the machine). This is called *shortcut learning*.
+
+**What we did.** We hide part of every image by replacing it with the mean training image, **both for training and for testing**, and we retrain the SVM (once) and the CNN (two seeds). We keep five versions of the images:
+
+- the full image;
+- the centre only (central square, 60 % of the side);
+- the periphery only (centre hidden);
+- the four corners only (squares of 15 % of the side, about 9 % of the pixels, outside the chest);
+- the top strip only (12 % of the height: neck and shoulders).
+
+We also look at the main CNN, trained on full images: we hide the same regions at test time only, and we compute its saliency (how much its output changes when a pixel changes, averaged over the test set).
+
+```{r fig3, fig.cap = "(a) Hidden regions (yellow: centre; cyan: corners; magenta: top strip), ridge coefficients, pixel importance in the random forest, and CNN saliency on the test set. (b) AUC after retraining on the visible region only (CNN: mean of two seeds).", out.width = "100%", fig.show = "hold"}
+fig("fig4a_maps.png"); fig("fig4b_masking.png")
+```
+
+**Results.**
+
+1. **The centre of the image is not needed.** With the centre hidden, the retrained CNN keeps `r nb(q("periphery_only", "cnn", "auc_val"))` validation AUC and `r nb(q("periphery_only", "cnn"))` test AUC, almost as much as with the centre alone (`r nb(q("centre_only", "cnn"))` on the test set).\
+   *Interpretation:* the model is retrained, so this only shows that it can do without the centre. The periphery still shows the edges and bases of the lungs, and the centre is mostly heart and spine.
+2. **Outside the chest, the signal is still strong.** With only the four corners (shoulders, background, upper abdomen), the CNN reaches `r nb(q("corners_only", "cnn", "auc_val"))` validation AUC and `r nb(q("corners_only", "cnn"))` test AUC. With only the neck-and-shoulder strip, it reaches `r nb(q("top_only", "cnn", "auc_val"))` and `r nb(q("top_only", "cnn"))`. The SVM shows the same pattern (`r nb(q("corners_only", "svm"))` and `r nb(q("top_only", "svm"))` on the test set).\
+   *Interpretation:* a large part of the performance does not come from the lungs. The corners may give away the age and build of the child, their position (sick children are often X-rayed lying down) or the imaging conditions. These go with the disease in this hospital, but there is no reason they would elsewhere.
+3. **The main CNN does not focus on the lungs.** Its saliency is spread over the whole image: the centre covers `r pc(sal$area_centre[1], 0)` % of the image and receives only `r pc(min(sal$saliency_centre), 0)` to `r pc(max(sal$saliency_centre), 0)` % of it. The random forest, on the contrary, picks pixels along the edges of the lungs (figure 3a). Tested on hidden images without retraining, the main CNN keeps `r nb(mt$auc_test[mt$region=="periphery_only"])` test AUC with the periphery only, against `r nb(mt$auc_test[mt$region=="centre_only"])` with the centre only.\
+   *Interpretation:* the CNN trained on full images uses the whole frame, and it depends more on the periphery than on the centre.
+4. **This shortcut carries over badly.** The "corners only" CNN loses `r nb(q("corners_only", "cnn", "auc_val") - q("corners_only", "cnn"), 2)` AUC from validation to test, against `r nb(q("full", "cnn", "auc_val") - q("full", "cnn"), 2)` on full images.\
+   *Interpretation:* the signal outside the lungs changes between the two extractions, which is part of the drop seen in section 3.
+
+# Discussion and limits
+
+- **Methods or data?** The algorithms do their job: they use whatever separates the two classes. What the results question is the dataset, where the label goes with the acquisition conditions, and the habit of judging a classifier on its AUC alone.
+- **Validation.** A validation set drawn from the same pool as the training set gives far too optimistic scores. The official test set is fairer, but it still comes from one hospital.
+- **What the shortcut is.** We can measure it but not name it, because MedMNIST gives no age, position or device. Cropping the images to the lungs, or testing on X-rays from another hospital (ChestX-ray14), would be the next steps.
+- **Our choices.** The Youden threshold weighs both errors equally; a screening tool would rather fix a target sensitivity. The images are shrunk to 64 px, which removes fine details that radiologists use.
+
+**Conclusion.**
+
+1. Linear models, a kernel PCA, a PCA + SVM, a random forest and a small CNN all detect pneumonia on this dataset, and the simple ones do almost as well as the CNN.
+2. Scores measured on the validation set are too optimistic: the test set, extracted separately, is the one to trust.
+3. A high AUC does not prove that the model looks at the lungs. Here a large part of the signal sits outside the chest, so before any real use the images should be cropped to the lungs and the model tested on another hospital.
+
+\vspace{2pt}
+\scriptsize
+**References.** J. Yang et al., "MedMNIST v2", *Scientific Data* 10:41, 2023 (data: <https://zenodo.org/records/10519652>). D. S. Kermany et al., *Cell* 172(5), 2018. R. Geirhos et al., "Shortcut learning in deep neural networks", *Nature Machine Intelligence* 2, 2020. J. R. Zech et al., "Variable generalization performance of a deep learning model to detect pneumonia in chest radiographs", *PLoS Medicine* 15(11), 2018. Code: `pneumonia_notebook.Rmd`.
